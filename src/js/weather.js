@@ -2,7 +2,7 @@
 // CLIENT OPEN-METEO, CACHE PAR COORDONNÉES/ALTITUDE & SYNCHRO PROFIL
 // =========================================================================
 
-import { formatDateShortFr } from './dates.js';
+import { formatDateShortFr, parseISODateUTC } from './dates.js';
 
 export const OPEN_METEO_ENDPOINT = 'https://api.open-meteo.com/v1/forecast';
 export const OPEN_METEO_DAILY_VARS = Object.freeze([
@@ -22,8 +22,6 @@ export const OPEN_METEO_HOURLY_VARS = Object.freeze([
   'precipitation',
   'snowfall'
 ]);
-
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function round1(value) {
   const rounded = Math.round(value * 10) / 10;
@@ -121,7 +119,7 @@ export function parseOpenMeteoForecast(payload) {
       const timeStr = h.time[i];
       if (typeof timeStr !== 'string' || timeStr.length < 13) continue;
       const dateISO = timeStr.slice(0, 10);
-      if (!ISO_DATE_RE.test(dateISO)) continue;
+      if (!parseISODateUTC(dateISO)) continue;
 
       const rain = toFiniteOrZero(h.rain?.[i]);
       const showers = toFiniteOrZero(h.showers?.[i]);
@@ -150,7 +148,7 @@ export function parseOpenMeteoForecast(payload) {
   const byDate = new Map();
   for (let i = 0; i < count; i++) {
     const dateISO = daily.time[i];
-    if (typeof dateISO !== 'string' || !ISO_DATE_RE.test(dateISO)) {
+    if (!parseISODateUTC(dateISO)) {
       throw new Error(`Date journalière Open-Meteo invalide à l'index ${i}`);
     }
 
@@ -302,11 +300,16 @@ export function formatHoverWeatherText(stageWeather, stageDateLabel, options = {
     if (options.status === 'past') {
       return `${prefix}Date passée (hors prévision)`;
     }
+    if (options.status === 'invalid') {
+      return `${prefix}Date invalide`;
+    }
     return `${prefix}Météo hors fenêtre (16 j)`;
   }
 
-  const tMin = Number(stageWeather.tempMinC).toFixed(1);
-  const tMax = Number(stageWeather.tempMaxC).toFixed(1);
+  const tMinVal = toFiniteOrNull(stageWeather.tempMinC);
+  const tMaxVal = toFiniteOrNull(stageWeather.tempMaxC);
+  const tMin = tMinVal === null ? '--' : normalizeZero(tMinVal).toFixed(1);
+  const tMax = tMaxVal === null ? '--' : normalizeZero(tMaxVal).toFixed(1);
   const cloud = Math.round(toFiniteOrZero(stageWeather.cloudPct));
   const rain = Number(toFiniteOrZero(stageWeather.rainMm)).toFixed(1);
   const snow = Number(toFiniteOrZero(stageWeather.snowfallCm)).toFixed(1);

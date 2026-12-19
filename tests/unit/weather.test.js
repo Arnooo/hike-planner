@@ -310,3 +310,99 @@ test('formatHoverWeatherText formats °C, %, mm, cm concisely and handles out-of
     'ven. 18 déc. • Date passée (hors prévision)'
   );
 });
+
+test('T5-U-02: 25h fall-back DST, null hourly slots, -0/-25.4 normalization, missing fields, URL bounds, non-finite hover, and 2026-02-29 rejection', () => {
+  // 25-hour fall-back DST day (2026-10-25) with null/undefined hourly entries
+  const fallDst = makeOpenMeteoFixture('2026-10-25', 2, {
+    0: { temperature_2m_min: -25.44, temperature_2m_max: -0.04, rain_sum: -0, showers_sum: 0 }
+  });
+  fallDst.hourly.time.splice(2, 0, '2026-10-25T02:00');
+  fallDst.hourly.temperature_2m.splice(2, 0, null);
+  fallDst.hourly.cloud_cover.splice(2, 0, undefined);
+  fallDst.hourly.rain.splice(2, 0, null);
+  fallDst.hourly.showers.splice(2, 0, null);
+  fallDst.hourly.precipitation.splice(2, 0, null);
+  fallDst.hourly.snowfall.splice(2, 0, undefined);
+
+  const fallMap = parseOpenMeteoForecast(fallDst);
+  const dFall = fallMap.get('2026-10-25');
+  assert.equal(dFall.hourly.length, 25);
+  assert.equal(dFall.hourly[2].tempC, null);
+  assert.equal(dFall.hourly[2].cloudPct, 0);
+  assert.equal(dFall.hourly[2].rainMm, 0);
+  assert.equal(dFall.hourly[2].snowfallCm, 0);
+  assert.equal(fallMap.get('2026-10-26').hourly.length, 24);
+  assert.equal(fallMap.get('2026-10-26').hourly[0].hour, 0);
+  assert.equal(dFall.tempMinC, -25.4);
+  assert.ok(Object.is(dFall.tempMaxC, 0), `Expected +0, got ${dFall.tempMaxC}`);
+  assert.ok(Object.is(dFall.rainMm, 0));
+
+  // Missing optional daily fields & omitted hourly section
+  const minimal = parseOpenMeteoForecast({
+    daily: {
+      time: ['2026-12-19'],
+      temperature_2m_min: [-0.02],
+      temperature_2m_max: [4.2]
+    }
+  });
+  const m0 = minimal.get('2026-12-19');
+  assert.ok(Object.is(m0.tempMinC, 0));
+  assert.equal(m0.cloudPct, 0);
+  assert.equal(m0.rainMm, 0);
+  assert.equal(m0.precipitationMm, 0);
+  assert.equal(m0.snowfallCm, 0);
+  assert.deepEqual(m0.hourly, []);
+
+  // Reject impossible calendar date 2026-02-29 & 2100-02-29
+  for (const badDate of ['2026-02-29', '2100-02-29']) {
+    assert.throws(
+      () =>
+        parseOpenMeteoForecast({
+          daily: {
+            time: [badDate],
+            temperature_2m_min: [0],
+            temperature_2m_max: [5]
+          }
+        }),
+      /Date journalière/i
+    );
+  }
+
+  // buildOpenMeteoUrl extreme bounds & validation
+  const minBound = new URL(buildOpenMeteoUrl({ lat: -90, lon: -180, elevation: -50, forecastDays: 0 }));
+  assert.equal(minBound.searchParams.get('latitude'), '-90');
+  assert.equal(minBound.searchParams.get('longitude'), '-180');
+  assert.equal(minBound.searchParams.get('elevation'), '-50');
+  assert.equal(minBound.searchParams.get('forecast_days'), '1');
+
+  const negZeroElev = new URL(buildOpenMeteoUrl({ lat: 90, lon: 180, elevation: -0.2, forecastDays: 99 }));
+  assert.equal(negZeroElev.searchParams.get('elevation'), '0');
+  assert.equal(negZeroElev.searchParams.get('forecast_days'), '16');
+
+  const nullDays = new URL(buildOpenMeteoUrl({ lat: 44, lon: 5, elevation: 1000, forecastDays: null }));
+  assert.equal(nullDays.searchParams.get('forecast_days'), '16');
+
+  assert.throws(() => buildOpenMeteoUrl({ lat: -90.1, lon: 0 }), RangeError);
+  assert.throws(() => buildOpenMeteoUrl({ lat: 0, lon: 180.1 }), RangeError);
+  assert.throws(() => buildOpenMeteoUrl({ lat: 0, lon: -180.1 }), RangeError);
+  assert.throws(() => buildOpenMeteoUrl({ lat: 0, lon: Infinity }), RangeError);
+
+  // formatHoverWeatherText safety against non-finite temps and invalid status
+  assert.equal(
+    formatHoverWeatherText({ tempMinC: null, tempMaxC: undefined, cloudPct: 50, rainMm: 0, snowfallCm: 0 }, 'sam. 19 déc.'),
+    'sam. 19 déc. • --/--°C • 50% • 0.0 mm • 0.0 cm'
+  );
+  assert.equal(
+    formatHoverWeatherText({ tempMinC: NaN, tempMaxC: Infinity, cloudPct: null, rainMm: undefined, snowfallCm: NaN }, 'J1'),
+    'J1 • --/--°C • 0% • 0.0 mm • 0.0 cm'
+  );
+  assert.equal(
+    formatHoverWeatherText({ tempMinC: -0, tempMaxC: 3.2, cloudPct: 20, rainMm: 0, snowfallCm: 0 }, 'J1'),
+    'J1 • 0.0/3.2°C • 20% • 0.0 mm • 0.0 cm'
+  );
+  assert.equal(
+    formatHoverWeatherText(null, 'J1', { status: 'invalid' }),
+    'J1 • Date invalide'
+  );
+});
+

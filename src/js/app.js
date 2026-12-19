@@ -100,16 +100,18 @@ function isValidCachedRoute(parsed) {
     Array.isArray(parsed.stages) &&
     parsed.stages.length === 3 &&
     parsed.stages.every(
-      s => s && Array.isArray(s.points) && s.points.length >= 2 && s.stats && typeof s.stats.distanceKm === 'number'
+      s => s && Array.isArray(s.points) && s.points.length >= 2 && s.stats && Number.isFinite(s.stats.distanceKm)
     ) &&
     Array.isArray(parsed.profile) &&
     parsed.profile.length >= 2 &&
     parsed.stats &&
-    typeof parsed.stats.distanceKm === 'number' &&
+    Number.isFinite(parsed.stats.distanceKm) &&
     Array.isArray(parsed.bivouacSnapped) &&
     parsed.bivouacSnapped.length === 2 &&
+    parsed.bivouacSnapped.every(b => Array.isArray(b?.coords) && b.coords.length >= 3) &&
     parsed.summitSnapped &&
-    Array.isArray(parsed.summitSnapped.coords)
+    Array.isArray(parsed.summitSnapped.coords) &&
+    parsed.summitSnapped.coords.length >= 3
   );
 }
 
@@ -126,7 +128,11 @@ async function computeLoopRoute(loop) {
       }
       sessionStorage.removeItem(CACHE_PREFIX + loop.id);
     }
-  } catch (_) {}
+  } catch (_) {
+    try {
+      sessionStorage.removeItem(CACHE_PREFIX + loop.id);
+    } catch (_) {}
+  }
 
   if (loop.useStaticGeojson) {
     const stages = loop.stagesDef.map(s => ({
@@ -338,6 +344,8 @@ let weatherReqSeq = 0;
 let selectedStartDate = getTodayParisISO();
 let lastProfileLayout = null;
 let currentWeatherState = null;
+let lastHoverClientX = null;
+let activeHoverUpdate = null;
 
 const weatherCache = new Map();
 const weatherInFlight = new Map();
@@ -389,8 +397,9 @@ async function fetchOpenMeteoForecastCached(ref, todayISO) {
     return mem.forecastByDate;
   }
 
+  const storageKey = WEATHER_STORAGE_PREFIX + cacheKey;
   try {
-    const raw = sessionStorage.getItem(WEATHER_STORAGE_PREFIX + cacheKey);
+    const raw = sessionStorage.getItem(storageKey);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (
@@ -405,9 +414,13 @@ async function fetchOpenMeteoForecastCached(ref, todayISO) {
           return forecastByDate;
         }
       }
-      sessionStorage.removeItem(WEATHER_STORAGE_PREFIX + cacheKey);
+      sessionStorage.removeItem(storageKey);
     }
-  } catch (_) {}
+  } catch (_) {
+    try {
+      sessionStorage.removeItem(storageKey);
+    } catch (_) {}
+  }
 
   if (weatherInFlight.has(cacheKey)) {
     return weatherInFlight.get(cacheKey);
@@ -523,6 +536,7 @@ function renderWeatherBand(state) {
   if (!band || !statusEl || !grid || !state) return;
 
   band.classList.remove('hidden');
+  band.dataset.weatherLoading = state.loading ? 'true' : 'false';
 
   const spans = lastProfileLayout?.stageSpans || computeStageKmSpans(state.routed);
   syncWeatherGridColumns(spans);
@@ -549,9 +563,10 @@ function renderWeatherBand(state) {
     statusEl.textContent = state.resolved?.noticeFr || 'Prévisions hors fenêtre Open-Meteo (16 jours).';
   }
 
+  const isInvalidDate = state.windowInfo?.status === 'invalid';
   const stageDates = state.stageDates && state.stageDates.length === 3
     ? state.stageDates
-    : [1, 2, 3].map(day => ({ day, dateISO: '', labelFr: `J${day}` }));
+    : [1, 2, 3].map(day => ({ day, dateISO: '', labelFr: '' }));
 
   const radiusClasses = {
     1: 'rounded-lg sm:rounded-none sm:rounded-l-lg border border-slate-200',
@@ -565,19 +580,21 @@ function renderWeatherBand(state) {
       const theme = DAY_THEMES[day];
       const ddmm = formatShortDDMM(sd.dateISO);
       const shortWeekday = sd.labelFr ? sd.labelFr.split(' ')[0] : '';
-      const dateHeader = ddmm ? `${shortWeekday} ${ddmm}`.trim() : sd.labelFr;
+      const dateHeader = isInvalidDate
+        ? ''
+        : (ddmm ? `${shortWeekday} ${ddmm}`.trim() : (sd.labelFr && sd.labelFr !== `J${day}` ? sd.labelFr : ''));
       const w = state.resolved?.days?.[day] || null;
 
       let bodyHtml;
       if (state.loading) {
         bodyHtml = `
           <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight mt-0.5 text-slate-400">
-            <span class="font-bold whitespace-nowrap">--/--°C</span>
-            <span class="whitespace-nowrap">☁ --%</span>
+            <span class="font-bold whitespace-nowrap">-- / --</span>
+            <span class="whitespace-nowrap">☁ --</span>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight text-slate-400">
-            <span class="whitespace-nowrap">💧 -- mm</span>
-            <span class="whitespace-nowrap">❄ -- cm</span>
+            <span class="whitespace-nowrap">💧 --</span>
+            <span class="whitespace-nowrap">❄ --</span>
           </div>
         `;
       } else if (w) {
@@ -591,6 +608,8 @@ function renderWeatherBand(state) {
             <span class="whitespace-nowrap" title="Neige">❄ ${w.snowfallCm.toFixed(1)} cm</span>
           </div>
         `;
+      } else if (isInvalidDate) {
+        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Date invalide</div>`;
       } else if (state.resolved?.status === 'error') {
         bodyHtml = `<div class="text-[10px] font-medium text-rose-700 mt-1 leading-tight">Indisponible</div>`;
       } else if (state.windowInfo?.minDateISO && sd.dateISO && sd.dateISO < state.windowInfo.minDateISO) {
@@ -604,7 +623,7 @@ function renderWeatherBand(state) {
              data-day="${day}" style="border-top: 2px solid ${theme.accent}">
           <div class="flex items-center justify-between gap-1 min-w-0">
             <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 leading-none ${theme.pillCls}">J${day}</span>
-            <span class="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">${dateHeader}</span>
+            ${dateHeader ? `<span class="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">${dateHeader}</span>` : ''}
           </div>
           ${bodyHtml}
         </div>
@@ -613,6 +632,9 @@ function renderWeatherBand(state) {
     .join('');
 
   setActiveWeatherDay(null);
+  if (!state.loading && !isElevationCollapsed && lastHoverClientX !== null && typeof activeHoverUpdate === 'function') {
+    activeHoverUpdate();
+  }
 }
 
 async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
@@ -683,12 +705,17 @@ appHooks.onGlobalRendered = () => {
   ++weatherReqSeq;
   currentWeatherState = null;
   lastProfileLayout = null;
+  lastHoverClientX = null;
+  activeHoverUpdate = null;
   setActiveWeatherDay(null);
   const band = document.getElementById('weather-band');
   const statusEl = document.getElementById('weather-status');
   const grid = document.getElementById('weather-cards-grid');
   const weatherReadout = document.getElementById('weather-readout');
-  if (band) band.classList.add('hidden');
+  if (band) {
+    band.classList.add('hidden');
+    delete band.dataset.weatherLoading;
+  }
   if (statusEl) {
     statusEl.classList.add('hidden');
     statusEl.textContent = '';
@@ -722,7 +749,9 @@ appHooks.onProfileHover = ({ day, baseText }) => {
     } else {
       const dayInfo = currentWeatherState.resolved?.days?.[day] || null;
       let statusOpt = currentWeatherState.resolved?.status;
-      if (!dayInfo && statusOpt !== 'error') {
+      if (currentWeatherState.windowInfo?.status === 'invalid') {
+        statusOpt = 'invalid';
+      } else if (!dayInfo && statusOpt !== 'error') {
         statusOpt = currentWeatherState.windowInfo?.minDateISO && sd?.dateISO && sd.dateISO < currentWeatherState.windowInfo.minDateISO
           ? 'past'
           : 'beyond-horizon';
@@ -763,6 +792,9 @@ async function selectView(viewId) {
   const seq = ++viewSeq;
   currentView = viewId;
   currentRoutedData = null;
+  lastProfileLayout = null;
+  lastHoverClientX = null;
+  activeHoverUpdate = null;
   activeLayerGroup.clearLayers();
   activeBivouacMarkers = {};
   activeStageBounds = {};
@@ -1171,6 +1203,7 @@ function renderElevationProfile(routed) {
   }
 
   function updateHover(clientX) {
+    lastHoverClientX = clientX;
     const rect = container.getBoundingClientRect();
     const km = hoverClientXToKm({
       clientX,
@@ -1205,6 +1238,7 @@ function renderElevationProfile(routed) {
   }
 
   function clearHover() {
+    lastHoverClientX = null;
     hoverLine.setAttribute('opacity', '0');
     hoverDot.setAttribute('opacity', '0');
     readout.textContent = `${routed.stats.altMin}–${routed.stats.altMax} m • ${routed.stats.distanceKm.toFixed(1)} km`;
@@ -1213,6 +1247,10 @@ function renderElevationProfile(routed) {
       appHooks.onProfileHoverClear(routed);
     }
   }
+
+  activeHoverUpdate = () => {
+    if (lastHoverClientX !== null) updateHover(lastHoverClientX);
+  };
 
   container.onmousemove = e => updateHover(e.clientX);
   container.onmouseleave = clearHover;
@@ -1227,6 +1265,7 @@ function toggleElevationPanel() {
   const body = document.getElementById('elevation-body');
   const icon = document.getElementById('toggle-elev-icon');
   if (isElevationCollapsed) {
+    lastHoverClientX = null;
     body.classList.add('hidden');
     icon.classList.add('rotate-180');
   } else {

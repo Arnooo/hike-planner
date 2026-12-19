@@ -124,8 +124,10 @@ export function computeProfileBounds(routed, width, height, padding = PROFILE_PA
   const plotH = height - padTop - padBottom;
 
   const maxKm = routed.stats.distanceKm || 1;
-  const minAlt = Math.max(0, Math.floor((routed.stats.altMin - 80) / 100) * 100);
-  const maxAlt = Math.ceil((routed.stats.altMax + 100) / 100) * 100;
+  const rawMinAlt = Math.floor((routed.stats.altMin - 80) / 100) * 100;
+  const minAlt = routed.stats.altMin >= 0 ? Math.max(0, rawMinAlt) : rawMinAlt;
+  const rawMaxAlt = Math.ceil((routed.stats.altMax + 100) / 100) * 100;
+  const maxAlt = rawMaxAlt === 0 ? 0 : rawMaxAlt;
   const altSpan = (maxAlt - minAlt) || 1;
 
   const xScale = km => padLeft + (km / maxKm) * plotW;

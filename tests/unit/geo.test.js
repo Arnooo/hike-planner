@@ -249,3 +249,32 @@ test('SVG profile bounds, downsampling, hoverClientXToKm, and interpolateProfile
   assert.ok(buildSvgLinePath(segs[0].pts, bounds.xScale, bounds.yScale).startsWith('M '));
   assert.ok(buildSvgAreaPath(segs[0].pts, bounds.xScale, bounds.yScale, bounds.minAlt).endsWith(' Z'));
 });
+
+test('T5-U-03: antipodal/pole-to-pole haversineKm and negative-elevation stats + computeProfileBounds', () => {
+  // Pole-to-pole & equatorial antipodes (~pi * R = ~20015.09 km)
+  const poleToPole = haversineKm(90, 0, -90, 0);
+  const eqAntipode = haversineKm(0, 0, 0, 180);
+  assert.ok(Number.isFinite(poleToPole) && Math.abs(poleToPole - Math.PI * 6371) < 1e-6);
+  assert.ok(Number.isFinite(eqAntipode) && Math.abs(eqAntipode - Math.PI * 6371) < 1e-6);
+
+  // Negative elevations (e.g., Dead Sea depression -420 m .. -150 m)
+  const negPts = [
+    { lat: 31.5, lon: 35.4, alt: -420 },
+    { lat: 31.55, lon: 35.42, alt: -300 },
+    { lat: 31.6, lon: 35.45, alt: -150 }
+  ];
+  const negStats = computeStatsFromPoints(negPts);
+  assert.equal(negStats.altMin, -420);
+  assert.equal(negStats.altMax, -150);
+  assert.equal(negStats.dPlus, 270);
+  assert.equal(negStats.dMinus, 0);
+
+  const bounds = computeProfileBounds({ stats: { distanceKm: 20, altMin: -420, altMax: -150 } }, 800, 140);
+  assert.equal(bounds.minAlt, -500);
+  assert.equal(bounds.maxAlt, 0);
+  assert.ok(Object.is(bounds.maxAlt, 0), 'Expected +0 for maxAlt');
+  assert.ok(bounds.minAlt <= -420 && bounds.maxAlt >= -150);
+  assert.ok(bounds.yScale(-150) < bounds.yScale(-420), 'Higher elevation must map to smaller SVG y');
+  assert.ok(bounds.yScale(-420) <= bounds.padTop + bounds.plotH);
+});
+

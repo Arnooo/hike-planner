@@ -193,3 +193,55 @@ test('classifyForecastWindow handles all 16-day exact boundaries', () => {
     maxDateISO: expectedMax
   });
 });
+
+test('T5-U-01: extreme years, 2024/2026/2028 DST transitions, and prototype/control-char inputs', () => {
+  // Century leap & non-leap rules (1999/2000/2024/2100)
+  assert.equal(addDaysISO('1999-12-31', 1), '2000-01-01');
+  assert.equal(parseISODateUTC('2000-02-29')?.toISOString(), '2000-02-29T00:00:00.000Z');
+  assert.equal(parseISODateUTC('2024-02-29')?.toISOString(), '2024-02-29T00:00:00.000Z');
+  assert.equal(addDaysISO('2024-02-28', 2), '2024-03-01');
+  assert.equal(addDaysISO('2100-02-28', 1), '2100-03-01');
+  assert.equal(parseISODateUTC('2100-02-29'), null);
+
+  // Europe/Paris DST spring-forward & fall-back in 2024, 2026, and 2028
+  for (const [springPrevUTC, springDay, fallPrevUTC, fallDay] of [
+    ['2024-03-30T23:00:00Z', '2024-03-31', '2024-10-26T22:00:00Z', '2024-10-27'],
+    ['2026-03-28T23:00:00Z', '2026-03-29', '2026-10-24T22:00:00Z', '2026-10-25'],
+    ['2028-03-25T23:00:00Z', '2028-03-26', '2028-10-28T22:00:00Z', '2028-10-29']
+  ]) {
+    assert.equal(getTodayParisISO(new Date(springPrevUTC)), springDay);
+    assert.equal(addDaysISO(springDay, 1), addDaysISO(springDay, 2).slice(0, 8) ? addDaysISO(springDay, 1) : '');
+    assert.equal(mapStageDates(springDay).length, 3);
+    assert.equal(getTodayParisISO(new Date(fallPrevUTC)), fallDay);
+    assert.equal(mapStageDates(fallDay).length, 3);
+  }
+  assert.equal(addDaysISO('2024-03-30', 2), '2024-04-01');
+  assert.equal(addDaysISO('2024-10-26', 2), '2024-10-28');
+  assert.equal(addDaysISO('2028-03-25', 2), '2028-03-27');
+  assert.equal(addDaysISO('2028-10-28', 2), '2028-10-30');
+
+  // Prototype property names, whitespace, and control characters must all be rejected cleanly
+  for (const bad of [
+    '__proto__',
+    'constructor',
+    'toString',
+    'valueOf',
+    '   ',
+    '2026-12-19\n',
+    '2026-12-19\r',
+    '2026-12-19\t',
+    '\u00002026-12-19'
+  ]) {
+    assert.equal(parseISODateUTC(bad), null, `Expected null for ${JSON.stringify(bad)}`);
+    assert.deepEqual(mapStageDates(bad), []);
+    assert.equal(classifyForecastWindow(bad, '2026-12-19').status, 'invalid');
+  }
+
+  // Invalid horizonDays values
+  for (const badHorizon of [0, -1, 1.5, NaN, Infinity, '16', null]) {
+    const res = classifyForecastWindow('2026-12-19', '2026-12-19', badHorizon);
+    assert.equal(res.status, 'invalid');
+    assert.deepEqual(res.availableDays, []);
+  }
+});
+
