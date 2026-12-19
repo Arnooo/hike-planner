@@ -112,9 +112,10 @@ export function formatDateShortFr(iso) {
  * Associe la date de départ J1 aux 3 étapes consécutives J1, J2, J3.
  * Retourne [] si startDateISO est invalide.
  */
-export function mapStageDates(startDateISO) {
+export function mapStageDates(startDateISO, dayCount = 3) {
   if (!parseISODateUTC(startDateISO)) return [];
-  return [1, 2, 3].map(day => {
+  const n = Number.isInteger(dayCount) && dayCount >= 1 ? Math.min(dayCount, 14) : 3;
+  return Array.from({ length: n }, (_, i) => i + 1).map(day => {
     const dateISO = addDaysISO(startDateISO, day - 1);
     return {
       day,
@@ -131,8 +132,11 @@ export function mapStageDates(startDateISO) {
 export function classifyForecastWindow(
   startDateISO,
   todayISO,
-  horizonDays = DEFAULT_FORECAST_HORIZON_DAYS
+  horizonDays = DEFAULT_FORECAST_HORIZON_DAYS,
+  dayCount = 3
 ) {
+  const n = Number.isInteger(dayCount) && dayCount >= 1 ? Math.min(dayCount, 14) : 3;
+  const allDays = Array.from({ length: n }, (_, i) => i + 1);
   const validToday = Boolean(parseISODateUTC(todayISO));
   const validHorizon = Number.isInteger(horizonDays) && horizonDays >= 1;
   const minDateISO = validToday ? todayISO : '';
@@ -142,13 +146,13 @@ export function classifyForecastWindow(
     return {
       status: 'invalid',
       availableDays: [],
-      outOfRangeDays: [1, 2, 3],
+      outOfRangeDays: allDays,
       minDateISO,
       maxDateISO
     };
   }
 
-  const stageDates = [1, 2, 3].map(day => ({
+  const stageDates = allDays.map(day => ({
     day,
     dateISO: addDaysISO(startDateISO, day - 1)
   }));
@@ -164,11 +168,11 @@ export function classifyForecastWindow(
   }
 
   let status;
-  if (availableDays.length === 3) {
+  if (availableDays.length === n) {
     status = 'in-range';
   } else if (availableDays.length > 0) {
     status = 'partial';
-  } else if (stageDates[2].dateISO < minDateISO) {
+  } else if (stageDates[n - 1].dateISO < minDateISO) {
     status = 'past';
   } else if (stageDates[0].dateISO > maxDateISO) {
     status = 'beyond-horizon';

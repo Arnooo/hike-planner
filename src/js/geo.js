@@ -21,6 +21,13 @@ export function haversineKm(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
 }
 
+export const BIVOUAC_COLORS = Object.freeze(['#2563eb', '#16a34a', '#9333ea', '#db2777', '#0891b2', '#ca8a04']);
+export const DAY_COLORS = Object.freeze(['#2563eb', '#ea580c', '#16a34a', '#9333ea', '#db2777', '#0891b2', '#ca8a04']);
+
+export function dayColor(day) {
+  return DAY_COLORS[(day - 1) % DAY_COLORS.length];
+}
+
 export function computeStatsFromPoints(pts) {
   let dist = 0;
   let dPlus = 0;
@@ -82,15 +89,29 @@ export function finalizeRoutedLoop(loop, stages, sourceLabel, sourceCls) {
 
   const totalStats = computeStatsFromPoints(profile);
 
-  const biv1Pt = finalizedStages[0].points[finalizedStages[0].points.length - 1];
-  const biv2Pt = finalizedStages[1].points[finalizedStages[1].points.length - 1];
-  const biv1Km = finalizedStages[0].stats.distanceKm;
-  const biv2Km = finalizedStages[0].stats.distanceKm + finalizedStages[1].stats.distanceKm;
+  // One bivouac at the end of every stage but the last (N days -> N-1 nights).
+  const bivouacSnapped = [];
+  let cumKm = 0;
+  for (let i = 0; i < finalizedStages.length - 1; i++) {
+    cumKm += finalizedStages[i].stats.distanceKm;
+    const endPt = finalizedStages[i].points[finalizedStages[i].points.length - 1];
+    const def = (loop.bivouacs || [])[i] || {};
+    bivouacSnapped.push({
+      num: i + 1,
+      name: `Bivouac ${i + 1} (fin J${i + 1})`,
+      desc: '',
+      color: BIVOUAC_COLORS[i % BIVOUAC_COLORS.length],
+      ...def,
+      coords: [endPt[0], endPt[1], Math.round(endPt[2])],
+      km: cumKm
+    });
+  }
 
+  const summitDef = loop.summit || { name: 'Point culminant', desc: '', coords: [0, 0, 0] };
   let maxPt = profile[0] || {
-    lat: loop.summit.coords[0],
-    lon: loop.summit.coords[1],
-    alt: loop.summit.coords[2],
+    lat: summitDef.coords[0],
+    lon: summitDef.coords[1],
+    alt: summitDef.coords[2],
     km: 0
   };
   for (const p of profile) {
@@ -103,12 +124,9 @@ export function finalizeRoutedLoop(loop, stages, sourceLabel, sourceCls) {
     stats: totalStats,
     sourceLabel,
     sourceCls,
-    bivouacSnapped: [
-      { ...loop.bivouacs[0], coords: [biv1Pt[0], biv1Pt[1], Math.round(biv1Pt[2])], km: biv1Km },
-      { ...loop.bivouacs[1], coords: [biv2Pt[0], biv2Pt[1], Math.round(biv2Pt[2])], km: biv2Km }
-    ],
+    bivouacSnapped,
     summitSnapped: {
-      ...loop.summit,
+      ...summitDef,
       coords: [maxPt.lat, maxPt.lon, Math.round(maxPt.alt)],
       km: maxPt.km
     }
@@ -150,18 +168,20 @@ export function computeProfileBounds(routed, width, height, padding = PROFILE_PA
 
 export function computeStageKmSpans(routed) {
   const stages = routed?.stages || [];
-  const kms = [0, 1, 2].map(idx => stages[idx]?.stats?.distanceKm ?? 0);
-  const total = kms[0] + kms[1] + kms[2];
-  return [1, 2, 3].map((day, idx) => ({
+  const n = stages.length || 3;
+  const kms = Array.from({ length: n }, (_, idx) => stages[idx]?.stats?.distanceKm ?? 0);
+  const total = kms.reduce((a, b) => a + b, 0);
+  return kms.map((_, idx) => idx + 1).map((day, idx) => ({
     day,
     km: kms[idx],
-    fraction: total > 0 ? kms[idx] / total : 1 / 3
+    fraction: total > 0 ? kms[idx] / total : 1 / n
   }));
 }
 
 export function buildProfileDaySegments(pts, stages, maxSamples = 350) {
   const step = Math.max(1, Math.floor(pts.length / maxSamples));
-  return [1, 2, 3].map(d => {
+  const dayNums = stages && stages.length ? stages.map(s => s.day) : [1, 2, 3];
+  return dayNums.map(d => {
     const seg = [];
     for (let i = 0; i < pts.length; i++) {
       if (pts[i].day === d) {

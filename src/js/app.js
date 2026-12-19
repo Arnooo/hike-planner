@@ -1,5 +1,7 @@
-import { PERTUIS_COORDS, LOOPS, getLoopById } from './loops.js';
+import { PERTUIS_COORDS, LOOPS } from './loops.js';
+import { fetchWithTimeout, routeSegmentBRouter, routeSegmentIGN } from './routing.js';
 import {
+  dayColor,
   PROFILE_PADDING,
   finalizeRoutedLoop,
   computeProfileBounds,
@@ -15,83 +17,71 @@ import {
 import {
   getTodayParisISO,
   mapStageDates,
-  classifyForecastWindow
+  classifyForecastWindow,
+  formatDateLabelFr
 } from './dates.js';
 import {
-  buildOpenMeteoUrl,
   getWeatherCacheKey,
   parseOpenMeteoForecast,
   resolveStagesWeather,
   formatHoverWeatherText
 } from './weather.js';
+import { computeTimeline, timeAtKm, formatClock, formatDuration, PACE_PRESETS } from './timing.js';
+import {
+  pickTrackSamples,
+  buildCombinedWeatherUrl,
+  splitCombinedPayload,
+  indexHourly,
+  weatherAt,
+  buildHourlyBuckets,
+  formatPointWeather
+} from './trackweather.js';
+import { buildWeatherTimelineSvg } from './weatherchart.js';
+import { createRainRadarLayer, createForecastGridLayer } from './weathermap.js';
+import * as API from './api.js';
+import { hikeDocToLoop, loopToHikeDoc, formatHikeSummary } from './hikes.js';
+
+// =========================================================================
+// 0. REGISTRE DES RANDONNÉES (catalogue intégré, profil utilisateur, recherche)
+// =========================================================================
+const hikeRegistry = new Map(LOOPS.map(l => [l.id, { ...l, navOrigin: 'all' }]));
+
+function getLoopById(id) {
+  return hikeRegistry.get(id) ?? null;
+}
+
+function registerHike(id, loop, navOrigin) {
+  const entry = { ...loop, id, navOrigin };
+  hikeRegistry.set(id, entry);
+  routeCache.delete(id);
+  return entry;
+}
+
+function escHtml(str) {
+  return String(str ?? '').replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const SETTINGS_KEY = 'hp_settings_v1';
+function loadSettings() {
+  try {
+    return { startHour: 8, pace: 'normal', ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+  } catch (_) {
+    return { startHour: 8, pace: 'normal' };
+  }
+}
+function saveSettings(patch) {
+  Object.assign(settings, patch);
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch (_) {}
+}
+const settings = loadSettings();
 
 // =========================================================================
 // 1. MOTEUR DE ROUTAGE SUR SENTIERS RÉELS (BRouter -> IGN -> Fallback)
 // =========================================================================
 const routeCache = new Map();
 const CACHE_PREFIX = 'rando_ign_v3_';
-
-async function fetchWithTimeout(url, timeoutMs = 11000) {
-  const controller = new AbortController();
-  const id = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(id);
-    return res;
-  } catch (e) {
-    clearTimeout(id);
-    throw e;
-  }
-}
-
-async function routeSegmentBRouter(waypointsLatLon) {
-  const lonlats = waypointsLatLon.map(([lat, lon]) => `${lon.toFixed(5)},${lat.toFixed(5)}`).join('|');
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=hiking-mountain&alternativeidx=0&format=geojson`;
-  const res = await fetchWithTimeout(url, 12000);
-  if (!res.ok) throw new Error(`BRouter HTTP ${res.status}`);
-  const geojson = await res.json();
-  const coords = geojson?.features?.[0]?.geometry?.coordinates;
-  if (!coords || coords.length < 2) throw new Error('BRouter géométrie vide');
-  return coords.map(c => [c[1], c[0], Math.round(c[2] ?? 0)]);
-}
-
-async function routeSegmentIGN(waypointsLatLon) {
-  const start = waypointsLatLon[0];
-  const end = waypointsLatLon[waypointsLatLon.length - 1];
-  const intermediates = waypointsLatLon.slice(1, -1);
-
-  let url =
-    `https://data.geopf.fr/navigation/itineraire?resource=bdtopo-osrm&profile=pedestrian` +
-    `&start=${start[1].toFixed(5)},${start[0].toFixed(5)}` +
-    `&end=${end[1].toFixed(5)},${end[0].toFixed(5)}&geometryFormat=geojson`;
-  if (intermediates.length) {
-    url += `&intermediates=${intermediates.map(([lat, lon]) => `${lon.toFixed(5)},${lat.toFixed(5)}`).join('|')}`;
-  }
-
-  const res = await fetchWithTimeout(url, 12000);
-  if (!res.ok) throw new Error(`IGN Nav HTTP ${res.status}`);
-  const data = await res.json();
-  const coords = data?.geometry?.coordinates;
-  if (!coords || coords.length < 2) throw new Error('IGN géométrie vide');
-
-  const step = Math.max(1, Math.floor(coords.length / 75));
-  const sampled = coords.filter((_, idx) => idx % step === 0 || idx === coords.length - 1);
-  const lons = sampled.map(c => c[0].toFixed(5)).join('|');
-  const lats = sampled.map(c => c[1].toFixed(5)).join('|');
-
-  try {
-    const altiUrl = `https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?lon=${lons}&lat=${lats}&resource=ign_rge_alti_wld&zonly=true`;
-    const altiRes = await fetchWithTimeout(altiUrl, 8000);
-    if (altiRes.ok) {
-      const altiData = await altiRes.json();
-      const elevations = altiData?.elevations || [];
-      if (elevations.length === sampled.length) {
-        return sampled.map((c, i) => [c[1], c[0], Math.round(elevations[i] > -999 ? elevations[i] : 500)]);
-      }
-    }
-  } catch (_) {}
-  return sampled.map(c => [c[1], c[0], 500]);
-}
 
 function isValidCachedRoute(parsed) {
   return Boolean(
@@ -143,7 +133,12 @@ async function computeLoopRoute(loop) {
       durationWinter: s.durationWinter || null,
       points: s.staticPoints
     }));
-    const result = finalizeRoutedLoop(loop, stages, 'Trace Géoportail', 'bg-sky-100 text-sky-800 border-sky-200');
+    const result = finalizeRoutedLoop(
+      loop,
+      stages,
+      loop.sourceLabel || 'Trace Géoportail',
+      loop.sourceCls || 'bg-sky-100 text-sky-800 border-sky-200'
+    );
     routeCache.set(loop.id, result);
     return result;
   }
@@ -243,16 +238,33 @@ attachScan25Fallback(scan25Layer);
 scan25Layer.addTo(map);
 updateLayerBadge('IGN Topo 1:25 000 (SCAN 25)', 'bg-emerald-500');
 
-let layerControl = L.control.layers(
-  {
-    'IGN Topo 1:25 000 (SCAN 25)': scan25Layer,
-    'Plan IGN v2': planIgnV2,
-    'IGN Satellite': ignSatellite,
-    'OpenTopoMap': openTopoMap
-  },
-  null,
-  { position: 'topright' }
-).addTo(map);
+// Couches météo (superposables) : radar observé + grille de prévision à l'heure choisie
+let weatherMapTime = null; // { dateISO, hour }
+const rainRadarLayer = createRainRadarLayer(L);
+const forecastGridLayer = createForecastGridLayer(L, map, () => weatherMapTime);
+const WEATHER_OVERLAYS = {
+  'Météo prévue (Open-Meteo, heure choisie)': forecastGridLayer,
+  'Radar pluie (RainViewer, temps réel)': rainRadarLayer
+};
+forecastGridLayer.on('error', () => showToast('Grille météo Open-Meteo indisponible'));
+rainRadarLayer.on('error', () => showToast('Radar RainViewer indisponible'));
+forecastGridLayer.on('rendered', () => updateWeatherMapLabel());
+map.on('overlayadd overlayremove', () => updateWeatherMapLabel());
+
+function buildLayerControl() {
+  return L.control.layers(
+    {
+      'IGN Topo 1:25 000 (SCAN 25)': scan25Layer,
+      'Plan IGN v2': planIgnV2,
+      'IGN Satellite': ignSatellite,
+      'OpenTopoMap': openTopoMap
+    },
+    WEATHER_OVERLAYS,
+    { position: 'topright' }
+  ).addTo(map);
+}
+
+let layerControl = buildLayerControl();
 
 map.on('baselayerchange', e => updateLayerBadge(e.name, 'bg-emerald-500'));
 
@@ -281,16 +293,7 @@ function applyCustomIgnKey() {
   attachScan25Fallback(scan25Layer);
   scan25Layer.addTo(map);
   updateLayerBadge('IGN Topo 1:25 000 (SCAN 25)', 'bg-emerald-500');
-  layerControl = L.control.layers(
-    {
-      'IGN Topo 1:25 000 (SCAN 25)': scan25Layer,
-      'Plan IGN v2': planIgnV2,
-      'IGN Satellite': ignSatellite,
-      'OpenTopoMap': openTopoMap
-    },
-    null,
-    { position: 'topright' }
-  ).addTo(map);
+  layerControl = buildLayerControl();
   closeIgnKeyModal();
   showToast('Clé IGN appliquée — chargement SCAN 25');
 }
@@ -358,6 +361,19 @@ const DAY_THEMES = {
   3: { accent: '#16a34a', pillCls: 'bg-emerald-600 text-white', activeCls: 'ring-2 ring-inset ring-emerald-600 bg-emerald-50/90' }
 };
 
+function dayTheme(day) {
+  return DAY_THEMES[day] || {
+    accent: dayColor(day),
+    pillCls: 'text-white',
+    pillStyle: `background:${dayColor(day)}`,
+    activeCls: 'ring-2 ring-inset ring-slate-500 bg-slate-100'
+  };
+}
+
+function currentDayCount() {
+  return currentRoutedData?.stages?.length || 3;
+}
+
 function formatShortDDMM(iso) {
   if (!iso || iso.length < 10) return '';
   return `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
@@ -367,8 +383,8 @@ function getLoopWeatherReference(loop, routed) {
   const keyPts = [
     loop.start.coords,
     loop.summit.coords,
-    ...loop.bivouacs.map(b => b.coords)
-  ];
+    ...(loop.bivouacs || []).map(b => b.coords)
+  ].filter(p => Array.isArray(p) && p.length >= 3);
   const lat = keyPts.reduce((s, p) => s + p[0], 0) / keyPts.length;
   const lon = keyPts.reduce((s, p) => s + p[1], 0) / keyPts.length;
 
@@ -387,14 +403,34 @@ function getLoopWeatherReference(loop, routed) {
   };
 }
 
-async function fetchOpenMeteoForecastCached(ref, todayISO) {
+function samplesCacheKey(samples) {
+  let h = 0;
+  for (const smp of samples) {
+    const str = `${smp.lat},${smp.lon},${smp.alt};`;
+    for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  }
+  return `${samples.length}_${(h >>> 0).toString(36)}`;
+}
+
+function decodeCombinedPayload(payload, sampleCount) {
+  const { ref, samples } = splitCombinedPayload(payload, sampleCount);
+  const forecastByDate = parseOpenMeteoForecast(ref);
+  const seriesList = samples.map(p => indexHourly(p));
+  return { forecastByDate, seriesList };
+}
+
+/**
+ * Une seule requête Open-Meteo par randonnée : point de référence (cartes J1..JN)
+ * + échantillons du tracé (météo horaire à leur position et altitude réelles).
+ */
+async function fetchTrackWeatherCached(ref, samples, todayISO) {
   const baseKey = getWeatherCacheKey(ref.lat, ref.lon, ref.elevation);
-  const cacheKey = `${todayISO}_${baseKey}`;
+  const cacheKey = `${todayISO}_${baseKey}_${samplesCacheKey(samples)}`;
   const now = Date.now();
 
   const mem = weatherCache.get(cacheKey);
   if (mem && now - mem.cachedAt < WEATHER_TTL_MS) {
-    return mem.forecastByDate;
+    return mem.data;
   }
 
   const storageKey = WEATHER_STORAGE_PREFIX + cacheKey;
@@ -402,16 +438,11 @@ async function fetchOpenMeteoForecastCached(ref, todayISO) {
     const raw = sessionStorage.getItem(storageKey);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (
-        parsed &&
-        typeof parsed.cachedAt === 'number' &&
-        now - parsed.cachedAt < WEATHER_TTL_MS &&
-        parsed.payload?.daily?.time
-      ) {
-        const forecastByDate = parseOpenMeteoForecast(parsed.payload);
-        if (forecastByDate.size > 0) {
-          weatherCache.set(cacheKey, { cachedAt: parsed.cachedAt, forecastByDate });
-          return forecastByDate;
+      if (parsed && typeof parsed.cachedAt === 'number' && now - parsed.cachedAt < WEATHER_TTL_MS && parsed.payload) {
+        const data = decodeCombinedPayload(parsed.payload, samples.length);
+        if (data.forecastByDate.size > 0) {
+          weatherCache.set(cacheKey, { cachedAt: parsed.cachedAt, data });
+          return data;
         }
       }
       sessionStorage.removeItem(storageKey);
@@ -427,28 +458,20 @@ async function fetchOpenMeteoForecastCached(ref, todayISO) {
   }
 
   const promise = (async () => {
-    const url = buildOpenMeteoUrl({
-      lat: ref.lat,
-      lon: ref.lon,
-      elevation: ref.elevation,
-      forecastDays: 16
-    });
-    const res = await fetchWithTimeout(url, 10000);
+    const url = buildCombinedWeatherUrl(ref, samples, 16);
+    const res = await fetchWithTimeout(url, 15000);
     if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
     const payload = await res.json();
-    const forecastByDate = parseOpenMeteoForecast(payload);
-    if (!forecastByDate || forecastByDate.size === 0) {
+    const data = decodeCombinedPayload(payload, samples.length);
+    if (!data.forecastByDate || data.forecastByDate.size === 0) {
       throw new Error('Réponse Open-Meteo vide');
     }
     const ts = Date.now();
-    weatherCache.set(cacheKey, { cachedAt: ts, forecastByDate });
+    weatherCache.set(cacheKey, { cachedAt: ts, data });
     try {
-      sessionStorage.setItem(
-        WEATHER_STORAGE_PREFIX + cacheKey,
-        JSON.stringify({ cachedAt: ts, payload })
-      );
+      sessionStorage.setItem(storageKey, JSON.stringify({ cachedAt: ts, payload }));
     } catch (_) {}
-    return forecastByDate;
+    return data;
   })();
 
   weatherInFlight.set(cacheKey, promise);
@@ -460,7 +483,7 @@ async function fetchOpenMeteoForecastCached(ref, todayISO) {
 }
 
 function updateDateSelectorUI(startDateISO) {
-  const stageDates = mapStageDates(startDateISO);
+  const stageDates = mapStageDates(startDateISO, currentDayCount());
   const preview = document.getElementById('date-range-preview');
   const mobileLabel = document.getElementById('mobile-date-btn-label');
 
@@ -473,19 +496,18 @@ function updateDateSelectorUI(startDateISO) {
     return;
   }
 
-  const colors = ['#2563eb', '#ea580c', '#16a34a'];
   if (preview) {
     preview.innerHTML = stageDates
-      .map((sd, idx) => `
+      .map(sd => `
         <span class="inline-flex items-center gap-1 bg-white border border-slate-200 px-1.5 py-0.5 rounded-md truncate">
-          <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${colors[idx]}"></span>
+          <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${dayColor(sd.day)}"></span>
           <span>J${sd.day} ${formatShortDDMM(sd.dateISO)}</span>
         </span>
       `)
       .join('');
   }
   if (mobileLabel) {
-    mobileLabel.textContent = `${formatShortDDMM(stageDates[0].dateISO)}→${formatShortDDMM(stageDates[2].dateISO)}`;
+    mobileLabel.textContent = `${formatShortDDMM(stageDates[0].dateISO)}→${formatShortDDMM(stageDates[stageDates.length - 1].dateISO)}`;
   }
 
   stageDates.forEach(sd => {
@@ -499,21 +521,21 @@ function updateDateSelectorUI(startDateISO) {
 
 function syncWeatherGridColumns(stageSpans) {
   const grid = document.getElementById('weather-cards-grid');
-  if (!grid || !Array.isArray(stageSpans) || stageSpans.length !== 3) return;
-  const p1 = Number((stageSpans[0].fraction * 100).toFixed(4));
-  const p2 = Number((stageSpans[1].fraction * 100).toFixed(4));
-  const p3 = Number(Math.max(0, 100 - p1 - p2).toFixed(4));
+  if (!grid || !Array.isArray(stageSpans) || stageSpans.length === 0) return;
+  const pcts = stageSpans.map(s => Number((s.fraction * 100).toFixed(4)));
+  const head = pcts.slice(0, -1);
+  const last = Number(Math.max(0, 100 - head.reduce((a, b) => a + b, 0)).toFixed(4));
   grid.style.setProperty(
     '--weather-cols',
-    `minmax(0, ${p1}%) minmax(0, ${p2}%) minmax(0, ${p3}%)`
+    [...head, last].map(p => `minmax(0, ${p}%)`).join(' ')
   );
+  grid.style.setProperty('--weather-count', String(stageSpans.length));
 }
 
 function setActiveWeatherDay(activeDay) {
   document.querySelectorAll('#weather-cards-grid .weather-day-card').forEach(card => {
     const day = Number(card.dataset.day);
-    const theme = DAY_THEMES[day];
-    if (!theme) return;
+    const theme = dayTheme(day);
     const clsList = theme.activeCls.split(' ');
     if (day === activeDay) {
       card.dataset.active = 'true';
@@ -563,21 +585,23 @@ function renderWeatherBand(state) {
     statusEl.textContent = state.resolved?.noticeFr || 'Prévisions hors fenêtre Open-Meteo (16 jours).';
   }
 
+  const n = state.routed?.stages?.length || 3;
   const isInvalidDate = state.windowInfo?.status === 'invalid';
-  const stageDates = state.stageDates && state.stageDates.length === 3
+  const stageDates = state.stageDates && state.stageDates.length === n
     ? state.stageDates
-    : [1, 2, 3].map(day => ({ day, dateISO: '', labelFr: '' }));
+    : Array.from({ length: n }, (_, i) => ({ day: i + 1, dateISO: '', labelFr: '' }));
 
-  const radiusClasses = {
-    1: 'rounded-lg sm:rounded-none sm:rounded-l-lg border border-slate-200',
-    2: 'rounded-lg sm:rounded-none border border-slate-200 sm:border-l-0',
-    3: 'rounded-lg sm:rounded-none sm:rounded-r-lg border border-slate-200 sm:border-l-0'
+  const radiusFor = day => {
+    if (n === 1) return 'rounded-lg border border-slate-200';
+    if (day === 1) return 'rounded-lg sm:rounded-none sm:rounded-l-lg border border-slate-200';
+    if (day === n) return 'rounded-lg sm:rounded-none sm:rounded-r-lg border border-slate-200 sm:border-l-0';
+    return 'rounded-lg sm:rounded-none border border-slate-200 sm:border-l-0';
   };
 
   grid.innerHTML = stageDates
     .map(sd => {
       const day = sd.day;
-      const theme = DAY_THEMES[day];
+      const theme = dayTheme(day);
       const ddmm = formatShortDDMM(sd.dateISO);
       const shortWeekday = sd.labelFr ? sd.labelFr.split(' ')[0] : '';
       const dateHeader = isInvalidDate
@@ -619,10 +643,10 @@ function renderWeatherBand(state) {
       }
 
       return `
-        <div class="weather-day-card bg-slate-50/80 ${radiusClasses[day]} px-1.5 sm:px-2 py-1.5 flex flex-col justify-between gap-0.5 overflow-hidden transition-colors"
+        <div class="weather-day-card bg-slate-50/80 ${radiusFor(day)} px-1.5 sm:px-2 py-1.5 flex flex-col justify-between gap-0.5 overflow-hidden transition-colors"
              data-day="${day}" style="border-top: 2px solid ${theme.accent}">
           <div class="flex items-center justify-between gap-1 min-w-0">
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 leading-none ${theme.pillCls}">J${day}</span>
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 leading-none ${theme.pillCls}" ${theme.pillStyle ? `style="${theme.pillStyle}"` : ''}>J${day}</span>
             ${dateHeader ? `<span class="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">${dateHeader}</span>` : ''}
           </div>
           ${bodyHtml}
@@ -632,71 +656,169 @@ function renderWeatherBand(state) {
     .join('');
 
   setActiveWeatherDay(null);
+  renderWeatherTimeline();
   if (!state.loading && !isElevationCollapsed && lastHoverClientX !== null && typeof activeHoverUpdate === 'function') {
     activeHoverUpdate();
   }
+}
+
+// -------------------------------------------------------------------------
+// Météo heure par heure le long du tracé (graphique + survol + carte)
+// -------------------------------------------------------------------------
+let currentTimeline = null; // { timeline, buckets, nights }
+
+function computeTrackTimeline(state) {
+  if (!state?.routed?.profile?.length) return null;
+  const paceFactor = (PACE_PRESETS[settings.pace] || PACE_PRESETS.normal).factor;
+  const timeline = computeTimeline(state.routed.profile, { startHour: settings.startHour, paceFactor });
+  let buckets = [];
+  let nights = [];
+  if (state.seriesList && state.samples && !state.loading) {
+    ({ buckets, nights } = buildHourlyBuckets(
+      state.routed.profile, timeline, state.stageDates, state.samples, state.seriesList
+    ));
+  }
+  return { timeline, buckets, nights };
+}
+
+function timelineXScale(routed, width) {
+  const plotW = width - PROFILE_PADDING.left - PROFILE_PADDING.right;
+  const maxKm = routed.stats.distanceKm || 1;
+  return km => PROFILE_PADDING.left + (km / maxKm) * plotW;
+}
+
+function renderWeatherTimeline() {
+  const wrap = document.getElementById('weather-timeline-wrap');
+  const container = document.getElementById('weather-timeline-container');
+  const svg = document.getElementById('weather-timeline-svg');
+  const note = document.getElementById('weather-timeline-note');
+  if (!wrap || !container || !svg) return;
+  const state = currentWeatherState;
+  if (!state || !state.routed) {
+    wrap.classList.add('hidden');
+    currentTimeline = null;
+    return;
+  }
+  wrap.classList.remove('hidden');
+  currentTimeline = computeTrackTimeline(state);
+  updateStageDurations();
+  const width = container.clientWidth;
+  const height = container.clientHeight;
+  const withWeather = currentTimeline?.buckets?.some(b => b.weather);
+  if (!withWeather) {
+    svg.innerHTML = '';
+    if (note) {
+      note.classList.remove('hidden');
+      note.textContent = state.loading
+        ? 'Chargement de la météo heure par heure le long du tracé…'
+        : 'Météo horaire indisponible pour ces dates (fenêtre Open-Meteo de 16 jours).';
+    }
+    return;
+  }
+  if (note) note.classList.add('hidden');
+  if (!width || !height) return;
+  svg.innerHTML = buildWeatherTimelineSvg({
+    buckets: currentTimeline.buckets,
+    nights: currentTimeline.nights,
+    days: currentTimeline.timeline.days,
+    width,
+    height,
+    xScale: timelineXScale(state.routed, width),
+    padLeft: PROFILE_PADDING.left,
+    padRight: PROFILE_PADDING.right
+  });
+  if (!weatherMapTime || !state.stageDates.some(sd => sd.dateISO === weatherMapTime.dateISO)) {
+    const first = currentTimeline.buckets.find(b => b.weather);
+    if (first) setWeatherMapTime(first.dateISO, first.hour);
+  }
+}
+
+function updateStageDurations() {
+  if (!currentTimeline) return;
+  for (const d of currentTimeline.timeline.days) {
+    const el = document.querySelector(`[data-stage-duration-day="${d.day}"]`);
+    if (el) {
+      el.textContent = `${formatDuration(d.endHour - d.startHour)} (${formatClock(d.startHour)} → ${formatClock(d.endHour)})`;
+    }
+  }
+}
+
+function setWeatherMapTime(dateISO, hour) {
+  if (!dateISO || !Number.isFinite(hour)) return;
+  const h = Math.max(0, Math.min(23, Math.floor(hour)));
+  if (weatherMapTime && weatherMapTime.dateISO === dateISO && weatherMapTime.hour === h) return;
+  weatherMapTime = { dateISO, hour: h };
+  updateWeatherMapLabel();
+  if (map.hasLayer(forecastGridLayer)) forecastGridLayer.refresh();
+}
+
+function updateWeatherMapLabel() {
+  const el = document.getElementById('weather-map-time');
+  if (!el) return;
+  if (!weatherMapTime) {
+    el.textContent = '';
+    return;
+  }
+  const active = map.hasLayer(forecastGridLayer);
+  el.textContent = `${active ? '🗺 Carte météo' : '🗺 Carte météo (calque désactivé)'} : ${formatDateLabelFr(weatherMapTime.dateISO)} ${String(weatherMapTime.hour).padStart(2, '0')}h`;
+}
+
+function pointWeatherAtKm(km, alt) {
+  const state = currentWeatherState;
+  if (!state || state.loading || !state.seriesList || !currentTimeline) return null;
+  const t = timeAtKm(state.routed.profile, currentTimeline.timeline, km);
+  if (!t) return null;
+  const sd = state.stageDates.find(x => x.day === t.day);
+  if (!sd) return null;
+  const w = weatherAt(state.samples, state.seriesList, km, alt, sd.dateISO, t.hour);
+  return { t, sd, w };
+}
+
+function updateTimelineHover(km) {
+  const line = document.getElementById('wx-hover-line');
+  const container = document.getElementById('weather-timeline-container');
+  if (!line || !container || !currentWeatherState?.routed) return;
+  if (km === null) {
+    line.setAttribute('opacity', '0');
+    return;
+  }
+  const x = timelineXScale(currentWeatherState.routed, container.clientWidth)(km);
+  line.setAttribute('x1', x);
+  line.setAttribute('x2', x);
+  line.setAttribute('opacity', '0.55');
 }
 
 async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
   if (!loop || !routed || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
   const reqSeq = ++weatherReqSeq;
   const todayISO = getTodayParisISO();
-  const stageDates = mapStageDates(selectedStartDate);
-  const windowInfo = classifyForecastWindow(selectedStartDate, todayISO, 16);
+  const dayCount = routed.stages.length;
+  const stageDates = mapStageDates(selectedStartDate, dayCount);
+  const windowInfo = classifyForecastWindow(selectedStartDate, todayISO, 16, dayCount);
   const ref = getLoopWeatherReference(loop, routed);
+  const samples = pickTrackSamples(routed.profile);
+  const base = { loopId: loop.id, routed, ref, stageDates, windowInfo, samples, seriesList: null };
 
   if (windowInfo.availableDays.length === 0) {
     const resolved = resolveStagesWeather(null, stageDates, windowInfo);
-    currentWeatherState = {
-      loopId: loop.id,
-      routed,
-      ref,
-      stageDates,
-      windowInfo,
-      resolved,
-      loading: false
-    };
+    currentWeatherState = { ...base, resolved, loading: false };
     renderWeatherBand(currentWeatherState);
     return;
   }
 
-  currentWeatherState = {
-    loopId: loop.id,
-    routed,
-    ref,
-    stageDates,
-    windowInfo,
-    resolved: null,
-    loading: true
-  };
+  currentWeatherState = { ...base, resolved: null, loading: true };
   renderWeatherBand(currentWeatherState);
 
   try {
-    const forecastByDate = await fetchOpenMeteoForecastCached(ref, todayISO);
+    const { forecastByDate, seriesList } = await fetchTrackWeatherCached(ref, samples, todayISO);
     if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
     const resolved = resolveStagesWeather(forecastByDate, stageDates, windowInfo);
-    currentWeatherState = {
-      loopId: loop.id,
-      routed,
-      ref,
-      stageDates,
-      windowInfo,
-      resolved,
-      loading: false
-    };
+    currentWeatherState = { ...base, seriesList, resolved, loading: false };
     renderWeatherBand(currentWeatherState);
   } catch (_err) {
     if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
     const resolved = resolveStagesWeather(null, stageDates, windowInfo);
-    currentWeatherState = {
-      loopId: loop.id,
-      routed,
-      ref,
-      stageDates,
-      windowInfo,
-      resolved,
-      loading: false
-    };
+    currentWeatherState = { ...base, resolved, loading: false };
     renderWeatherBand(currentWeatherState);
   }
 }
@@ -704,6 +826,7 @@ async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
 appHooks.onGlobalRendered = () => {
   ++weatherReqSeq;
   currentWeatherState = null;
+  currentTimeline = null;
   lastProfileLayout = null;
   lastHoverClientX = null;
   activeHoverUpdate = null;
@@ -712,6 +835,7 @@ appHooks.onGlobalRendered = () => {
   const statusEl = document.getElementById('weather-status');
   const grid = document.getElementById('weather-cards-grid');
   const weatherReadout = document.getElementById('weather-readout');
+  const pointReadout = document.getElementById('weather-point-readout');
   if (band) {
     band.classList.add('hidden');
     delete band.dataset.weatherLoading;
@@ -725,6 +849,11 @@ appHooks.onGlobalRendered = () => {
     weatherReadout.classList.add('hidden');
     weatherReadout.textContent = '';
   }
+  if (pointReadout) {
+    pointReadout.classList.add('hidden');
+    pointReadout.textContent = '';
+  }
+  renderWeatherTimeline();
 };
 
 appHooks.onLoopRendered = (loop, routed, seq) => {
@@ -734,10 +863,12 @@ appHooks.onLoopRendered = (loop, routed, seq) => {
 appHooks.onProfileLayout = (_routed, layout) => {
   lastProfileLayout = layout;
   syncWeatherGridColumns(layout?.stageSpans);
+  renderWeatherTimeline();
 };
 
-appHooks.onProfileHover = ({ day, baseText }) => {
+appHooks.onProfileHover = ({ day, baseText, km, alt }) => {
   const weatherReadout = document.getElementById('weather-readout');
+  const pointReadout = document.getElementById('weather-point-readout');
   if (weatherReadout && currentWeatherState) {
     const sd = currentWeatherState.stageDates?.[day - 1];
     const ddmm = sd ? formatShortDDMM(sd.dateISO) : '';
@@ -760,16 +891,37 @@ appHooks.onProfileHover = ({ day, baseText }) => {
     }
     weatherReadout.classList.remove('hidden');
   }
+  if (pointReadout) {
+    const pw = Number.isFinite(km) ? pointWeatherAtKm(km, alt) : null;
+    if (pw?.w) {
+      pointReadout.textContent = `📍 J${pw.t.day} ${formatPointWeather(pw.w, { clock: formatClock(pw.t.hour), alt })}`;
+      pointReadout.classList.remove('hidden');
+      setWeatherMapTime(pw.sd.dateISO, pw.t.hour);
+    } else if (currentTimeline && Number.isFinite(km)) {
+      const t = timeAtKm(currentWeatherState.routed.profile, currentTimeline.timeline, km);
+      pointReadout.textContent = t ? `🕑 Passage estimé J${t.day} à ${formatClock(t.hour)}` : '';
+      pointReadout.classList.toggle('hidden', !t);
+    } else {
+      pointReadout.classList.add('hidden');
+    }
+  }
+  if (Number.isFinite(km)) updateTimelineHover(km);
   setActiveWeatherDay(day);
   return baseText;
 };
 
 appHooks.onProfileHoverClear = () => {
   const weatherReadout = document.getElementById('weather-readout');
+  const pointReadout = document.getElementById('weather-point-readout');
   if (weatherReadout) {
     weatherReadout.classList.add('hidden');
     weatherReadout.textContent = '';
   }
+  if (pointReadout) {
+    pointReadout.classList.add('hidden');
+    pointReadout.textContent = '';
+  }
+  updateTimelineHover(null);
   setActiveWeatherDay(null);
 };
 
@@ -801,13 +953,36 @@ async function selectView(viewId) {
   if (map.hasLayer(hoverMarker)) map.removeLayer(hoverMarker);
 
   const allBtn = document.getElementById('btn-view-all');
+  const tabOf = id => (id === 'search' || id === 'mine' || id === 'all') ? id : (getLoopById(id)?.navOrigin || 'all');
+  updateNavTabs(tabOf(viewId));
   if (viewId === 'all') {
     allBtn.className = 'w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border bg-emerald-600 text-white border-emerald-400 shadow-sm';
     renderGlobalView();
   } else {
     allBtn.className = 'w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20';
-    const loop = getLoopById(viewId);
-    if (loop) await renderSingleLoop(loop, seq);
+    if (viewId === 'search') {
+      renderSearchView();
+      return;
+    } else if (viewId === 'mine') {
+      await renderMineView(seq);
+      return;
+    } else {
+      let loop = getLoopById(viewId);
+      if (loop?.pendingSavedId) {
+        setLoader(true, 'Chargement de la randonnée…');
+        try {
+          const doc = await API.getHike(loop.pendingSavedId);
+          loop = registerHike(viewId, hikeDocToLoop(doc, viewId), 'mine');
+          loop.savedId = doc.id;
+        } catch (err) {
+          setLoader(false);
+          showToast(`Randonnée indisponible : ${err.message}`);
+          return;
+        }
+        if (seq !== viewSeq) return;
+      }
+      if (loop) await renderSingleLoop(loop, seq);
+    }
   }
   closeMobileSidebar();
 }
@@ -825,7 +1000,7 @@ function renderGlobalView() {
         <div class="text-sm font-bold">Pertuis (Vaucluse)</div>
       </div>
       <div class="p-3 text-xs text-slate-600">
-        Les 7 boucles de 3 jours sont situées entre <strong>30 min et 1h30</strong> de route.
+        Les boucles du catalogue (3 jours) sont situées entre <strong>30 min et 1h30</strong> de route.
       </div>
     </div>
   `);
@@ -874,6 +1049,10 @@ function renderGlobalView() {
 
   document.getElementById('download-gpx-btn').classList.add('hidden');
   document.getElementById('sidebar-content').innerHTML = `
+    <div class="text-[11px] text-slate-500 leading-relaxed">
+      Catalogue d'exemples : 6 boucles de 3 jours autour de Pertuis. Utilisez
+      <strong>Rechercher</strong> pour trouver des randonnées autour de n'importe quel lieu.
+    </div>
     <div class="space-y-2.5">
       ${LOOPS.map((loop, idx) => `
         <div data-action="select-view" data-view-id="${loop.id}" class="cursor-pointer group bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-3 transition shadow-sm">
@@ -931,12 +1110,12 @@ async function renderSingleLoop(loop, seq = viewSeq) {
     <div>
       <div class="bg-slate-800 text-white px-3.5 py-2.5">
         <div class="text-[11px] uppercase tracking-wider text-slate-300 font-semibold">Départ / Arrivée</div>
-        <div class="text-sm font-bold">${loop.start.name}</div>
+        <div class="text-sm font-bold">${escHtml(loop.start.name)}</div>
       </div>
       <div class="p-3 text-xs text-slate-700 space-y-1.5">
         <div class="flex justify-between"><span class="text-slate-500">Altitude :</span><span class="font-semibold">${Math.round(startPt[2])} m</span></div>
         <div class="flex justify-between"><span class="text-slate-500">GPS :</span><span class="font-mono">${startPt[0].toFixed(4)}, ${startPt[1].toFixed(4)}</span></div>
-        <p class="pt-1 text-slate-600 leading-relaxed">${loop.start.desc}</p>
+        <p class="pt-1 text-slate-600 leading-relaxed">${escHtml(loop.start.desc)}</p>
       </div>
     </div>
   `);
@@ -948,12 +1127,12 @@ async function renderSingleLoop(loop, seq = viewSeq) {
     <div>
       <div class="bg-orange-600 text-white px-3.5 py-2.5">
         <div class="text-[11px] uppercase tracking-wider text-orange-100 font-semibold">Point culminant • km ${sum.km.toFixed(1)}</div>
-        <div class="text-sm font-bold">${sum.name}</div>
+        <div class="text-sm font-bold">${escHtml(sum.name)}</div>
       </div>
       <div class="p-3 text-xs text-slate-700 space-y-1.5">
         <div class="flex justify-between"><span class="text-slate-500">Altitude réelle :</span><span class="font-semibold">${sum.coords[2]} m</span></div>
         <div class="flex justify-between"><span class="text-slate-500">GPS :</span><span class="font-mono">${sum.coords[0].toFixed(4)}, ${sum.coords[1].toFixed(4)}</span></div>
-        <p class="pt-1 text-slate-600 leading-relaxed">${sum.desc}</p>
+        <p class="pt-1 text-slate-600 leading-relaxed">${escHtml(sum.desc)}</p>
       </div>
     </div>
   `);
@@ -976,12 +1155,12 @@ async function renderSingleLoop(loop, seq = viewSeq) {
       <div>
         <div class="text-white px-3.5 py-2.5" style="background:${biv.color}">
           <div class="text-[11px] uppercase tracking-wider opacity-90 font-semibold">Bivouac Nuit ${biv.num} • km ${biv.km.toFixed(1)}</div>
-          <div class="text-sm font-bold">${biv.name}</div>
+          <div class="text-sm font-bold">${escHtml(biv.name)}</div>
         </div>
         <div class="p-3 text-xs text-slate-700 space-y-1.5">
           <div class="flex justify-between"><span class="text-slate-500">Altitude :</span><span class="font-semibold">${biv.coords[2]} m</span></div>
           <div class="flex justify-between"><span class="text-slate-500">GPS :</span><span class="font-mono">${gpsStr}</span></div>
-          <p class="pt-1 text-slate-600 leading-relaxed">${biv.desc}</p>
+          <p class="pt-1 text-slate-600 leading-relaxed">${escHtml(biv.desc)}</p>
           <button type="button" data-action="copy-gps" data-gps="${gpsStr}" data-label="Bivouac ${biv.num}" class="mt-1.5 w-full bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold py-1.5 rounded-lg border border-slate-300 transition">
             Copier les coordonnées GPS
           </button>
@@ -1011,16 +1190,23 @@ async function renderSingleLoop(loop, seq = viewSeq) {
   const st = routed.stats;
   document.getElementById('sidebar-content').innerHTML = `
     <div class="flex items-center justify-between gap-2">
-      <button type="button" data-action="select-view" data-view-id="all" class="text-xs font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1">
-        <span>←</span><span>Les 7 boucles</span>
+      <button type="button" data-action="select-view" data-view-id="${loop.navOrigin || 'all'}" class="text-xs font-semibold text-emerald-700 hover:text-emerald-900 flex items-center gap-1">
+        <span>←</span><span>${NAV_BACK_LABELS[loop.navOrigin || 'all']}</span>
       </button>
-      <span class="text-[10px] px-2 py-0.5 rounded-full border font-semibold ${routed.sourceCls}">${routed.sourceLabel}</span>
+      <span class="text-[10px] px-2 py-0.5 rounded-full border font-semibold ${routed.sourceCls}">${escHtml(routed.sourceLabel)}</span>
     </div>
 
     <div>
-      <h2 class="text-base font-bold text-slate-900 leading-snug">${loop.title}</h2>
-      <p class="text-xs text-slate-500 mt-0.5">${loop.driveTime} • ${loop.subtitle}</p>
+      <h2 class="text-base font-bold text-slate-900 leading-snug">${escHtml(loop.title)}</h2>
+      <p class="text-xs text-slate-500 mt-0.5">${escHtml(loop.driveTime)} • ${escHtml(loop.subtitle)}</p>
+      <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+        <span class="px-2 py-0.5 rounded-full border ${loop.kind === 'traverse' ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-slate-100 text-slate-700 border-slate-200'}">${loop.kind === 'traverse' ? 'Traversée (retour à prévoir)' : 'Boucle'}</span>
+        <span class="px-2 py-0.5 rounded-full border bg-slate-100 text-slate-700 border-slate-200">${routed.stages.length} jour${routed.stages.length > 1 ? 's' : ''} · ${routed.bivouacSnapped.length} bivouac${routed.bivouacSnapped.length > 1 ? 's' : ''}</span>
+      </div>
     </div>
+
+    <div id="hike-actions">${renderHikeActions(loop)}</div>
+    ${renderSearchInsights(loop)}
 
     <div class="grid grid-cols-2 gap-2">
       <div class="bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
@@ -1041,16 +1227,17 @@ async function renderSingleLoop(loop, seq = viewSeq) {
       </div>
     </div>
 
+    ${loop.tips ? `
     <div class="bg-amber-50/80 border border-amber-200 rounded-xl p-3 text-[11px] text-amber-950 leading-relaxed">
-      <strong class="block mb-0.5">Infos hiver & bivouac :</strong>
-      ${loop.tips}
-    </div>
+      <strong class="block mb-0.5">${loop.coldBadge ? 'Infos hiver & bivouac' : 'Infos terrain & bivouac'} :</strong>
+      ${escHtml(loop.tips)}
+    </div>` : ''}
 
     <div>
-      <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Étapes routées (J1 / J2 / J3)</div>
+      <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Étapes (J1 → J${routed.stages.length})</div>
       <div class="space-y-2">
         ${(() => {
-          const stageDates = mapStageDates(selectedStartDate);
+          const stageDates = mapStageDates(selectedStartDate, routed.stages.length);
           return routed.stages.map(stage => {
             const sd = stageDates[stage.day - 1];
             const ddmm = sd ? formatShortDDMM(sd.dateISO) : '';
@@ -1060,7 +1247,7 @@ async function renderSingleLoop(loop, seq = viewSeq) {
             <div class="flex items-center justify-between gap-2">
               <span class="flex items-center gap-2 text-xs font-bold text-slate-800 min-w-0">
                 <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${stage.color}"></span>
-                <span class="truncate">${stage.title}</span>
+                <span class="truncate">${escHtml(stage.title)}</span>
               </span>
               <span data-stage-date-day="${stage.day}" class="text-[10px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded-md shrink-0">${stageDateText}</span>
             </div>
@@ -1069,12 +1256,13 @@ async function renderSingleLoop(loop, seq = viewSeq) {
               <span>+${stage.stats.dPlus} m</span>
               <span>-${stage.stats.dMinus} m</span>
             </div>
-            ${stage.durationDry ? `
-              <div class="mt-1.5 pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
+            <div class="mt-1.5 pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px]">
+              <span class="text-slate-600" title="Durée de marche estimée (DIN 33466), heure de départ et rythme réglables sous le profil">🕑 Estimé : <strong data-stage-duration-day="${stage.day}">—</strong></span>
+              ${stage.durationDry ? `
                 <span class="text-slate-600">⏱ Sec : <strong>${stage.durationDry}</strong></span>
                 <span class="text-sky-700">❄️ Hiver : <strong>${stage.durationWinter}</strong></span>
-              </div>
-            ` : ''}
+              ` : ''}
+            </div>
           </div>
         `;
           }).join('');
@@ -1094,9 +1282,9 @@ async function renderSingleLoop(loop, seq = viewSeq) {
                   <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">${SVG_TENT}</svg>
                 </div>
                 <div class="min-w-0 flex-1">
-                  <div class="text-xs font-bold text-slate-900 leading-snug">${biv.name}</div>
+                  <div class="text-xs font-bold text-slate-900 leading-snug">${escHtml(biv.name)}</div>
                   <div class="text-[11px] font-medium text-slate-500">km ${biv.km.toFixed(1)} • ${biv.coords[2]} m</div>
-                  <p class="text-[11px] text-slate-600 mt-1 leading-relaxed">${biv.desc}</p>
+                  <p class="text-[11px] text-slate-600 mt-1 leading-relaxed">${escHtml(biv.desc)}</p>
                 </div>
               </div>
               <div class="mt-2 pt-2 border-t border-slate-200/70 flex items-center justify-between">
@@ -1119,10 +1307,576 @@ async function renderSingleLoop(loop, seq = viewSeq) {
     if (seq === viewSeq && currentView === loop.id) renderElevationProfile(routed);
   }, 40);
 
+  updateDateSelectorUI(selectedStartDate);
   if (typeof appHooks.onLoopRendered === 'function') {
     appHooks.onLoopRendered(loop, routed, seq);
   }
 }
+
+// =========================================================================
+// 4b. COMPTE UTILISATEUR, « MES RANDOS » & RECHERCHE DE RANDONNÉES
+// =========================================================================
+const NAV_BACK_LABELS = { all: 'Catalogue', mine: 'Mes randos', search: 'Résultats de recherche' };
+const accountState = { checked: false, apiAvailable: false, user: null, signup: false, saved: [] };
+const searchState = {
+  origin: (() => {
+    try {
+      return JSON.parse(localStorage.getItem('hp_search_origin') || 'null') || { lat: 43.6945, lon: 5.503, name: 'Pertuis' };
+    } catch (_) {
+      return { lat: 43.6945, lon: 5.503, name: 'Pertuis' };
+    }
+  })(),
+  maxDriveMin: 60,
+  days: 3,
+  maxKmDay: 16,
+  maxDPlusDay: 1000,
+  description: '',
+  loopOnly: false,
+  running: false,
+  progress: null,
+  error: null,
+  result: null,
+  pickOnMap: false,
+  seq: 0
+};
+
+function updateNavTabs(active) {
+  document.querySelectorAll('[data-nav-tab]').forEach(btn => {
+    const on = btn.dataset.navTab === active;
+    btn.classList.toggle('bg-emerald-600', on);
+    btn.classList.toggle('text-white', on);
+    btn.classList.toggle('border-emerald-400', on);
+    btn.classList.toggle('bg-white/10', !on);
+    btn.classList.toggle('text-slate-200', !on);
+    btn.classList.toggle('border-white/15', !on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+function renderAccountBox() {
+  const box = document.getElementById('account-box');
+  if (!box) return;
+  if (!accountState.apiAvailable) {
+    box.innerHTML = '';
+    return;
+  }
+  if (accountState.user) {
+    box.innerHTML = `
+      <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-200 bg-white/10 border border-white/15 px-2 py-1 rounded-lg max-w-[150px]">
+        <span aria-hidden="true">👤</span><span class="truncate" id="account-name">${escHtml(accountState.user.display_name)}</span>
+      </span>
+      <button type="button" data-action="logout" class="text-[11px] font-semibold text-slate-300 hover:text-white underline underline-offset-2">Déconnexion</button>`;
+  } else {
+    box.innerHTML = `
+      <button type="button" data-action="open-login" class="text-[11px] font-semibold text-emerald-200 bg-white/10 hover:bg-white/20 border border-white/15 px-2.5 py-1 rounded-lg">Se connecter</button>`;
+  }
+}
+
+async function refreshAccount() {
+  try {
+    const me = await API.getMe();
+    accountState.apiAvailable = true;
+    accountState.user = me.user;
+    accountState.signup = Boolean(me.signup);
+  } catch (_) {
+    accountState.apiAvailable = false;
+    accountState.user = null;
+  }
+  accountState.checked = true;
+  document.querySelectorAll('[data-requires-api]').forEach(el => el.classList.toggle('hidden', !accountState.apiAvailable));
+  renderAccountBox();
+  if (accountState.user) await loadSavedHikes();
+}
+
+async function loadSavedHikes() {
+  try {
+    const { hikes } = await API.listHikes();
+    accountState.saved = hikes;
+    for (const h of hikes) {
+      const id = `saved:${h.id}`;
+      const existing = hikeRegistry.get(id);
+      if (!existing || existing.pendingSavedId) {
+        hikeRegistry.set(id, {
+          id,
+          navOrigin: 'mine',
+          pendingSavedId: h.id,
+          title: h.title,
+          shortName: h.title,
+          globalColor: h.color || '#0284c7',
+          start: h.start
+        });
+      }
+    }
+  } catch (_) {
+    accountState.saved = [];
+  }
+}
+
+function findSavedIdForLoop(loop) {
+  if (loop.savedId) return loop.savedId;
+  const catalogueId = loop.navOrigin === 'all' ? loop.id : null;
+  const match = accountState.saved.find(h =>
+    (catalogueId && h.source?.catalogueId === catalogueId) || h.title === loop.title
+  );
+  return match?.id || null;
+}
+
+function renderHikeActions(loop) {
+  if (!accountState.apiAvailable) return '';
+  if (!accountState.user) {
+    return `
+      <div class="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[11px] text-slate-600">
+        <span>Connectez-vous pour enregistrer cette randonnée dans votre profil.</span>
+        <button type="button" data-action="open-login" class="shrink-0 font-semibold text-emerald-800 bg-white border border-emerald-200 px-2.5 py-1 rounded-lg hover:bg-emerald-50">Connexion</button>
+      </div>`;
+  }
+  const savedId = findSavedIdForLoop(loop);
+  if (savedId) {
+    return `
+      <div class="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-[11px] text-emerald-900">
+        <span>★ Enregistrée dans le profil de <strong>${escHtml(accountState.user.display_name)}</strong></span>
+        <button type="button" data-action="delete-hike" data-saved-id="${escHtml(savedId)}" class="shrink-0 font-semibold text-rose-700 bg-white border border-rose-200 px-2.5 py-1 rounded-lg hover:bg-rose-50">Retirer</button>
+      </div>`;
+  }
+  return `
+    <button type="button" data-action="save-hike" data-view-id="${escHtml(loop.id)}"
+      class="w-full bg-amber-500 hover:bg-amber-600 text-white font-semibold text-xs py-2 rounded-xl shadow-sm transition">
+      ☆ Enregistrer dans mon profil (${escHtml(accountState.user.display_name)})
+    </button>`;
+}
+
+function renderSearchInsights(loop) {
+  const info = loop.doc?.search;
+  if (!info) return '';
+  const m = info.matches || {};
+  const chips = [
+    ...(m.summits || []).slice(0, 5).map(n => `⛰ ${n}`),
+    ...(m.lakes || []).slice(0, 3).map(n => `💧 ${n}`),
+    m.waterPoints ? `🚰 ${m.waterPoints} point(s) d'eau` : null
+  ].filter(Boolean);
+  return `
+    <div class="bg-violet-50/70 border border-violet-200 rounded-xl p-3 text-[11px] text-violet-950 space-y-1.5">
+      <div class="flex items-center justify-between"><strong>Pourquoi cette proposition</strong><span class="font-mono">score ${escHtml(info.score)}</span></div>
+      ${(info.reasons || []).length ? `<ul class="list-disc pl-4 space-y-0.5">${info.reasons.map(r => `<li>${escHtml(r)}</li>`).join('')}</ul>` : ''}
+      ${chips.length ? `<div class="flex flex-wrap gap-1">${chips.map(c => `<span class="px-1.5 py-0.5 rounded bg-white border border-violet-200">${escHtml(c)}</span>`).join('')}</div>` : ''}
+    </div>`;
+}
+
+async function saveCurrentHike(viewId) {
+  const loop = getLoopById(viewId);
+  if (!loop || !currentRoutedData || currentView !== viewId) return;
+  const doc = loop.doc
+    ? { ...loop.doc, title: loop.title }
+    : loopToHikeDoc(loop, currentRoutedData);
+  try {
+    const saved = await API.saveHike(doc);
+    loop.savedId = saved.id;
+    await loadSavedHikes();
+    showToast(`« ${loop.shortName || loop.title} » enregistrée dans votre profil`);
+    rerenderDetailActions(loop);
+  } catch (err) {
+    showToast(`Enregistrement impossible : ${err.message}`);
+  }
+}
+
+async function deleteSavedHike(savedId) {
+  if (!window.confirm('Retirer cette randonnée de votre profil ?')) return;
+  try {
+    await API.deleteHike(savedId);
+    hikeRegistry.delete(`saved:${savedId}`);
+    for (const l of hikeRegistry.values()) if (l.savedId === savedId) delete l.savedId;
+    await loadSavedHikes();
+    showToast('Randonnée retirée du profil');
+    if (currentView === `saved:${savedId}`) {
+      selectView('mine');
+    } else {
+      const loop = getLoopById(currentView);
+      if (loop) rerenderDetailActions(loop);
+    }
+  } catch (err) {
+    showToast(`Suppression impossible : ${err.message}`);
+  }
+}
+
+function rerenderDetailActions(loop) {
+  const holder = document.getElementById('hike-actions');
+  if (holder) holder.innerHTML = renderHikeActions(loop);
+}
+
+// ---- Vue « Mes randos » ----------------------------------------------------
+async function renderMineView(seq) {
+  setLoader(false);
+  document.getElementById('download-gpx-btn').classList.add('hidden');
+  document.getElementById('elevation-empty').classList.remove('hidden');
+  document.getElementById('elevation-container').classList.add('hidden');
+  document.getElementById('elev-readout').textContent = 'Sélectionnez une randonnée';
+  if (typeof appHooks.onGlobalRendered === 'function') appHooks.onGlobalRendered();
+  const content = document.getElementById('sidebar-content');
+
+  if (!accountState.checked) await refreshAccount();
+  if (seq !== viewSeq) return;
+  if (!accountState.apiAvailable) {
+    content.innerHTML = `<div class="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">Serveur de profils indisponible : seules les randonnées du catalogue sont accessibles.</div>`;
+    return;
+  }
+  if (!accountState.user) {
+    content.innerHTML = renderLoginForm('mine');
+    return;
+  }
+  await loadSavedHikes();
+  if (seq !== viewSeq) return;
+  const hikes = accountState.saved;
+  const allPts = [];
+  hikes.forEach((h, idx) => {
+    const c = h.start?.coords;
+    if (!Array.isArray(c)) return;
+    allPts.push([c[0], c[1]]);
+    const marker = L.marker([c[0], c[1]], { icon: createBadgeIcon(h.color || '#0284c7', SVG_FLAG, 30) })
+      .addTo(activeLayerGroup)
+      .bindTooltip(`${idx + 1}. ${escHtml(h.title)}`, { direction: 'top' });
+    marker.on('click', () => selectView(`saved:${h.id}`));
+  });
+  if (allPts.length) {
+    currentBounds = L.latLngBounds(allPts);
+    map.flyToBounds(currentBounds, { padding: [50, 50], duration: 0.6, maxZoom: 11 });
+  }
+  content.innerHTML = `
+    <div class="flex items-center justify-between gap-2">
+      <h2 class="text-sm font-bold text-slate-900">Mes randonnées (${hikes.length})</h2>
+      <span class="text-[11px] text-slate-500">${escHtml(accountState.user.display_name)}</span>
+    </div>
+    ${hikes.length === 0 ? `<div class="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">Aucune randonnée enregistrée. Lancez une <button type="button" data-action="select-view" data-view-id="search" class="font-semibold text-emerald-800 underline">recherche</button> ou ouvrez le catalogue, puis « Enregistrer dans mon profil ».</div>` : ''}
+    <div class="space-y-2.5" id="saved-hikes-list">
+      ${hikes.map(h => `
+        <div data-action="select-view" data-view-id="saved:${escHtml(h.id)}" class="saved-hike-card cursor-pointer group bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-3 transition shadow-sm">
+          <div class="flex items-start gap-2.5">
+            <span class="w-3 h-3 rounded-full mt-1 shrink-0" style="background:${escHtml(h.color || '#0284c7')}"></span>
+            <div class="min-w-0 flex-1">
+              <div class="text-sm font-bold text-slate-900 leading-snug">${escHtml(h.title)}</div>
+              <div class="text-[11px] text-slate-500 mt-0.5">${escHtml(h.subtitle || '')}</div>
+            </div>
+          </div>
+          <div class="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+            <span class="font-semibold text-emerald-700">${escHtml(formatHikeSummary(h.stats, h.days))}</span>
+            <span class="text-slate-500 truncate">${escHtml(h.driveTime || '')}</span>
+          </div>
+        </div>`).join('')}
+    </div>`;
+}
+
+function renderLoginForm(context) {
+  return `
+    <form id="login-form" data-context="${context}" class="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+      <div>
+        <h2 class="text-sm font-bold text-slate-900">Connexion</h2>
+        <p class="text-[11px] text-slate-500 mt-0.5">Vos randonnées enregistrées sont liées à votre profil.</p>
+      </div>
+      <label class="block text-[11px] font-semibold text-slate-700">Identifiant
+        <input name="username" autocomplete="username" required class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" /></label>
+      <label class="block text-[11px] font-semibold text-slate-700">Mot de passe
+        <input name="password" type="password" autocomplete="current-password" required minlength="8" class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" /></label>
+      <label class="register-only hidden block text-[11px] font-semibold text-slate-700">Nom affiché
+        <input name="display_name" autocomplete="nickname" class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" /></label>
+      <div id="login-error" class="hidden text-[11px] font-medium text-rose-700"></div>
+      <div class="flex items-center justify-between gap-2">
+        ${accountState.signup ? `<button type="button" data-action="toggle-register" class="text-[11px] font-semibold text-emerald-800 underline">Créer un compte</button>` : '<span></span>'}
+        <button type="submit" class="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold">Se connecter</button>
+      </div>
+    </form>`;
+}
+
+async function submitLoginForm(form) {
+  const data = Object.fromEntries(new FormData(form).entries());
+  const registering = form.dataset.mode === 'register';
+  const errEl = form.querySelector('#login-error');
+  try {
+    const res = registering
+      ? await API.register(data.username, data.password, data.display_name || data.username)
+      : await API.login(data.username, data.password);
+    accountState.user = res.user;
+    renderAccountBox();
+    await loadSavedHikes();
+    showToast(`Bienvenue ${res.user.display_name} !`);
+    const ctx = form.dataset.context;
+    if (ctx === 'mine') selectView('mine');
+    else {
+      const loop = getLoopById(currentView);
+      if (loop) rerenderDetailActions(loop);
+      else selectView(currentView);
+    }
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+}
+
+async function doLogout() {
+  try {
+    await API.logout();
+  } catch (_) {}
+  accountState.user = null;
+  accountState.saved = [];
+  for (const id of [...hikeRegistry.keys()]) if (id.startsWith('saved:')) hikeRegistry.delete(id);
+  for (const l of hikeRegistry.values()) delete l.savedId;
+  renderAccountBox();
+  showToast('Déconnecté');
+  if (currentView === 'mine' || currentView.startsWith('saved:')) selectView('mine');
+  else {
+    const loop = getLoopById(currentView);
+    if (loop) rerenderDetailActions(loop);
+  }
+}
+
+// ---- Vue « Rechercher » ----------------------------------------------------
+let originMarker = null;
+
+function renderSearchView() {
+  setLoader(false);
+  document.getElementById('download-gpx-btn').classList.add('hidden');
+  document.getElementById('elevation-empty').classList.remove('hidden');
+  document.getElementById('elevation-container').classList.add('hidden');
+  document.getElementById('elev-readout').textContent = 'Sélectionnez une randonnée';
+  if (typeof appHooks.onGlobalRendered === 'function') appHooks.onGlobalRendered();
+
+  const st = searchState;
+  const content = document.getElementById('sidebar-content');
+  content.innerHTML = `
+    <form id="search-form" class="space-y-3">
+      <div>
+        <label for="search-place" class="block text-[11px] font-bold uppercase tracking-wider text-slate-600">Lieu de départ (voiture)</label>
+        <div class="mt-1 flex gap-1.5">
+          <input id="search-place" list="search-place-list" autocomplete="off" value="${escHtml(st.origin?.name || '')}"
+            placeholder="Ville, adresse…" class="min-w-0 flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+          <button type="button" data-action="geolocate" title="Ma position" class="px-2.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-sm">📍</button>
+          <button type="button" data-action="pick-on-map" title="Choisir sur la carte" class="px-2.5 rounded-lg border ${st.pickOnMap ? 'bg-emerald-600 text-white border-emerald-500' : 'border-slate-300 hover:bg-slate-50'} text-sm">🗺</button>
+        </div>
+        <datalist id="search-place-list"></datalist>
+        <div id="search-origin-coords" class="mt-1 text-[10px] text-slate-500 font-mono">${st.origin ? `${st.origin.lat.toFixed(4)}, ${st.origin.lon.toFixed(4)}` : 'Aucun lieu choisi'}</div>
+      </div>
+      <div class="grid grid-cols-2 gap-2">
+        <label class="block text-[11px] font-semibold text-slate-700">Temps de route max
+          <select name="maxDriveMin" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm">
+            ${[20, 30, 45, 60, 75, 90, 120, 150, 180].map(v => `<option value="${v}" ${v === st.maxDriveMin ? 'selected' : ''}>${v >= 60 ? `${Math.floor(v / 60)}h${String(v % 60).padStart(2, '0')}` : `${v} min`}</option>`).join('')}
+          </select></label>
+        <label class="block text-[11px] font-semibold text-slate-700">Nombre de jours
+          <input name="days" type="number" min="1" max="10" value="${st.days}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
+        <label class="block text-[11px] font-semibold text-slate-700">Km max / jour
+          <input name="maxKmDay" type="number" min="4" max="60" step="1" value="${st.maxKmDay}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
+        <label class="block text-[11px] font-semibold text-slate-700">D+ max / jour (m)
+          <input name="maxDPlusDay" type="number" min="150" max="3500" step="50" value="${st.maxDPlusDay}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
+      </div>
+      <label class="block text-[11px] font-semibold text-slate-700">Ce que vous cherchez
+        <textarea name="description" rows="3" maxlength="500" placeholder="Ex : boucle sauvage avec des sommets et un lac, bivouac près d'une source…"
+          class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">${escHtml(st.description)}</textarea></label>
+      <label class="flex items-center gap-2 text-[11px] font-semibold text-slate-700">
+        <input name="loopOnly" type="checkbox" ${st.loopOnly ? 'checked' : ''} /> Boucles uniquement (retour au point de départ)</label>
+      <button type="submit" ${st.running ? 'disabled' : ''}
+        class="w-full bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold text-sm py-2.5 rounded-xl shadow-sm transition">
+        ${st.running ? 'Recherche en cours…' : '🔎 Chercher des randonnées'}</button>
+    </form>
+    <div id="search-results">${renderSearchResults()}</div>`;
+  drawSearchMap();
+}
+
+function renderSearchResults() {
+  const st = searchState;
+  if (st.running) {
+    const pct = Math.round((st.progress?.progress || 0) * 100);
+    return `
+      <div class="bg-sky-50 border border-sky-200 rounded-xl p-3 text-[11px] text-sky-900 space-y-1.5" id="search-progress">
+        <div class="flex justify-between"><span>${escHtml(st.progress?.message || 'Démarrage…')}</span><span class="font-mono">${pct}%</span></div>
+        <div class="h-1.5 bg-sky-100 rounded-full overflow-hidden"><div class="h-full bg-sky-600 transition-all" style="width:${pct}%"></div></div>
+        <div class="text-sky-700">Isochrone IGN, itinéraires OSM, altitude, étapes et accès routier : 20 à 60 s.</div>
+      </div>`;
+  }
+  if (st.error) {
+    return `<div class="bg-rose-50 border border-rose-200 rounded-xl p-3 text-[11px] text-rose-900">${escHtml(st.error)}</div>`;
+  }
+  const res = st.result;
+  if (!res) return '';
+  const labels = res.criteria?.prefs?.labels || [];
+  return `
+    <div class="space-y-2.5">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-sm font-bold text-slate-900">${res.results.length} proposition${res.results.length > 1 ? 's' : ''}</h2>
+        <span class="text-[10px] text-slate-500">${escHtml(res.isochroneSource || '')}</span>
+      </div>
+      ${labels.length ? `<div class="flex flex-wrap gap-1 text-[10px]">${labels.map(l => `<span class="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">${escHtml(l)}</span>`).join('')}</div>` : ''}
+      ${res.message ? `<div class="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">${escHtml(res.message)}</div>` : ''}
+      ${res.results.map((h, i) => `
+        <div data-action="select-view" data-view-id="result:${st.seq}:${i}" class="search-result-card cursor-pointer bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-3 transition shadow-sm">
+          <div class="flex items-start gap-2.5">
+            <span class="w-5 h-5 rounded-full text-white text-[10px] font-bold flex items-center justify-center shrink-0" style="background:${escHtml(h.color)}">${i + 1}</span>
+            <div class="min-w-0 flex-1">
+              <div class="text-sm font-bold text-slate-900 leading-snug">${escHtml(h.title)}</div>
+              <div class="text-[11px] text-slate-500 mt-0.5">${escHtml(h.subtitle)}</div>
+            </div>
+          </div>
+          <div class="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
+            <span class="font-semibold text-emerald-700">${escHtml(formatHikeSummary(h.stats, h.stages.length))}</span>
+            <span class="text-slate-500">🚗 ${escHtml(h.driveTime)}</span>
+          </div>
+          ${(h.search?.violations || []).length ? `<div class="mt-1 text-[10px] text-amber-800">⚠ ${escHtml(h.search.violations.join(' · '))}</div>` : ''}
+        </div>`).join('')}
+    </div>`;
+}
+
+function updateSearchResultsPanel() {
+  const el = document.getElementById('search-results');
+  if (el && currentView === 'search') el.innerHTML = renderSearchResults();
+  const btn = document.querySelector('#search-form button[type="submit"]');
+  if (btn && currentView === 'search') {
+    btn.disabled = searchState.running;
+    btn.textContent = searchState.running ? 'Recherche en cours…' : '🔎 Chercher des randonnées';
+  }
+}
+
+function drawSearchMap() {
+  if (currentView !== 'search') return;
+  activeLayerGroup.clearLayers();
+  const st = searchState;
+  const pts = [];
+  if (st.result?.isochrone?.length) {
+    const ring = st.result.isochrone.map(p => [p[1], p[0]]);
+    L.polygon(ring, { color: '#0f766e', weight: 1.5, fillColor: '#14b8a6', fillOpacity: 0.08, dashArray: '4,4', interactive: false }).addTo(activeLayerGroup);
+    pts.push(...ring);
+  }
+  if (st.origin) {
+    originMarker = L.marker([st.origin.lat, st.origin.lon], { icon: createBadgeIcon('#0f172a', SVG_HOME, 34), draggable: true })
+      .addTo(activeLayerGroup)
+      .bindTooltip(escHtml(st.origin.name || 'Départ'), { direction: 'top' });
+    originMarker.on('dragend', e => setSearchOrigin(e.target.getLatLng().lat, e.target.getLatLng().lng));
+    pts.push([st.origin.lat, st.origin.lon]);
+  }
+  (st.result?.results || []).forEach((h, i) => {
+    const coords = h.stages.flatMap(s => s.points.map(p => [p[0], p[1]]));
+    L.polyline(coords, { color: '#ffffff', weight: 5, opacity: 0.7 }).addTo(activeLayerGroup);
+    const line = L.polyline(coords, { color: h.color, weight: 3, opacity: 0.95 }).addTo(activeLayerGroup);
+    line.on('click', () => selectView(`result:${st.seq}:${i}`));
+    line.bindTooltip(`${i + 1}. ${escHtml(h.title)}`, { sticky: true });
+    const start = coords[0];
+    L.marker(start, { icon: createBadgeIcon(h.color, SVG_FLAG, 28) })
+      .addTo(activeLayerGroup)
+      .on('click', () => selectView(`result:${st.seq}:${i}`));
+    pts.push(...coords.filter((_, k) => k % 20 === 0));
+  });
+  if (pts.length > 1) {
+    currentBounds = L.latLngBounds(pts);
+    map.flyToBounds(currentBounds, { padding: [40, 40], duration: 0.6 });
+  } else if (pts.length === 1) {
+    currentBounds = L.latLngBounds(pts);
+    map.flyTo(pts[0], 10, { duration: 0.6 });
+  }
+}
+
+async function setSearchOrigin(lat, lon, name) {
+  searchState.origin = { lat, lon, name: name || `${lat.toFixed(3)}, ${lon.toFixed(3)}` };
+  try {
+    localStorage.setItem('hp_search_origin', JSON.stringify(searchState.origin));
+  } catch (_) {}
+  if (!name) {
+    const city = await API.reverseGeocode(lat, lon);
+    if (city) {
+      searchState.origin.name = city;
+      try {
+        localStorage.setItem('hp_search_origin', JSON.stringify(searchState.origin));
+      } catch (_) {}
+    }
+  }
+  if (currentView === 'search') {
+    const input = document.getElementById('search-place');
+    if (input) input.value = searchState.origin.name;
+    const coords = document.getElementById('search-origin-coords');
+    if (coords) coords.textContent = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    drawSearchMap();
+  }
+}
+
+let geocodeTimer = null;
+let geocodeSuggestions = [];
+function onPlaceInput(input) {
+  clearTimeout(geocodeTimer);
+  const q = input.value;
+  const match = geocodeSuggestions.find(s => s.name === q);
+  if (match) {
+    setSearchOrigin(match.lat, match.lon, match.city || match.name);
+    return;
+  }
+  geocodeTimer = setTimeout(async () => {
+    try {
+      geocodeSuggestions = await API.geocode(q);
+    } catch (_) {
+      geocodeSuggestions = [];
+    }
+    const list = document.getElementById('search-place-list');
+    if (list) list.innerHTML = geocodeSuggestions.map(s => `<option value="${escHtml(s.name)}"></option>`).join('');
+  }, 300);
+}
+
+async function submitSearch(form) {
+  const fd = new FormData(form);
+  const st = searchState;
+  st.maxDriveMin = Number(fd.get('maxDriveMin')) || 60;
+  st.days = Math.max(1, Math.min(10, Number(fd.get('days')) || 3));
+  st.maxKmDay = Math.max(4, Math.min(60, Number(fd.get('maxKmDay')) || 16));
+  st.maxDPlusDay = Math.max(150, Math.min(3500, Number(fd.get('maxDPlusDay')) || 1000));
+  st.description = String(fd.get('description') || '').slice(0, 500);
+  st.loopOnly = fd.get('loopOnly') === 'on';
+  if (!st.origin) {
+    showToast('Choisissez un lieu de départ');
+    return;
+  }
+  const mySeq = ++st.seq;
+  st.running = true;
+  st.error = null;
+  st.result = null;
+  st.progress = null;
+  updateSearchResultsPanel();
+  drawSearchMap();
+  try {
+    const result = await API.runSearch(
+      {
+        origin: st.origin,
+        maxDriveMin: st.maxDriveMin,
+        days: st.days,
+        maxKmDay: st.maxKmDay,
+        maxDPlusDay: st.maxDPlusDay,
+        description: st.description,
+        loopOnly: st.loopOnly
+      },
+      job => {
+        if (mySeq !== st.seq) return;
+        st.progress = job;
+        updateSearchResultsPanel();
+      },
+      { isCancelled: () => mySeq !== st.seq }
+    );
+    if (mySeq !== st.seq) return;
+    st.result = result;
+    for (const id of [...hikeRegistry.keys()]) if (id.startsWith('result:')) hikeRegistry.delete(id);
+    result.results.forEach((doc, i) => {
+      const id = `result:${mySeq}:${i}`;
+      registerHike(id, hikeDocToLoop(doc, id), 'search');
+    });
+  } catch (err) {
+    if (mySeq !== st.seq) return;
+    st.error = err.message || 'Recherche impossible';
+  } finally {
+    if (mySeq === st.seq) {
+      st.running = false;
+      updateSearchResultsPanel();
+      drawSearchMap();
+    }
+  }
+}
+
+map.on('click', e => {
+  if (currentView === 'search' && searchState.pickOnMap) {
+    searchState.pickOnMap = false;
+    setSearchOrigin(e.latlng.lat, e.latlng.lng);
+    renderSearchView();
+  }
+});
 
 // =========================================================================
 // 5. PROFIL ALTIMÉTRIQUE SVG HAUTE PRÉCISION SYNCHRONISÉ
@@ -1158,8 +1912,7 @@ function renderElevationProfile(routed) {
   }
 
   const keyMarkers = [
-    { km: routed.bivouacSnapped[0].km, alt: routed.bivouacSnapped[0].coords[2], label: 'Biv. 1', color: '#2563eb' },
-    { km: routed.bivouacSnapped[1].km, alt: routed.bivouacSnapped[1].coords[2], label: 'Biv. 2', color: '#16a34a' },
+    ...routed.bivouacSnapped.map(b => ({ km: b.km, alt: b.coords[2], label: `Biv. ${b.num}`, color: b.color })),
     { km: routed.summitSnapped.km, alt: routed.summitSnapped.coords[2], label: `${routed.summitSnapped.coords[2]}m`, color: '#ea580c' }
   ];
 
@@ -1282,6 +2035,7 @@ function toggleElevationPanel() {
 
 window.addEventListener('resize', () => {
   if (currentRoutedData && !isElevationCollapsed) renderElevationProfile(currentRoutedData);
+  else renderWeatherTimeline();
 });
 
 // =========================================================================
@@ -1344,7 +2098,7 @@ function downloadCurrentGPX() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = getGpxFilename(loop.id);
+  a.download = getGpxFilename(String(loop.id).replace(/[^a-z0-9_-]+/gi, '_'));
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -1426,10 +2180,119 @@ document.getElementById('sidebar-content').addEventListener('click', e => {
   const actionEl = e.target.closest('[data-action]');
   if (!actionEl) return;
 
+  handleAction(actionEl);
+});
+
+function handleAction(actionEl) {
   const { action } = actionEl.dataset;
   if (action === 'select-view') selectView(actionEl.dataset.viewId);
   else if (action === 'zoom-stage') zoomToStage(Number(actionEl.dataset.day));
   else if (action === 'focus-bivouac') focusBivouac(Number(actionEl.dataset.bivouac));
+  else if (action === 'save-hike') saveCurrentHike(actionEl.dataset.viewId);
+  else if (action === 'delete-hike') deleteSavedHike(actionEl.dataset.savedId);
+  else if (action === 'open-login') openAuthModal();
+  else if (action === 'logout') doLogout();
+  else if (action === 'toggle-register') {
+    const form = actionEl.closest('form');
+    const reg = form.dataset.mode !== 'register';
+    form.dataset.mode = reg ? 'register' : 'login';
+    form.querySelectorAll('.register-only').forEach(el => el.classList.toggle('hidden', !reg));
+    form.querySelector('h2').textContent = reg ? 'Créer un compte' : 'Connexion';
+    form.querySelector('button[type="submit"]').textContent = reg ? 'Créer le compte' : 'Se connecter';
+    actionEl.textContent = reg ? "J'ai déjà un compte" : 'Créer un compte';
+    form.querySelector('input[name="password"]').autocomplete = reg ? 'new-password' : 'current-password';
+  } else if (action === 'geolocate') {
+    if (!navigator.geolocation) return showToast('Géolocalisation indisponible');
+    navigator.geolocation.getCurrentPosition(
+      pos => setSearchOrigin(pos.coords.latitude, pos.coords.longitude),
+      () => showToast('Position refusée ou indisponible'),
+      { timeout: 10000 }
+    );
+  } else if (action === 'pick-on-map') {
+    searchState.pickOnMap = !searchState.pickOnMap;
+    actionEl.classList.toggle('bg-emerald-600', searchState.pickOnMap);
+    actionEl.classList.toggle('text-white', searchState.pickOnMap);
+    if (searchState.pickOnMap) {
+      showToast('Cliquez sur la carte pour choisir le lieu de départ');
+      closeMobileSidebar();
+    }
+  }
+}
+
+document.getElementById('sidebar-content').addEventListener('submit', e => {
+  e.preventDefault();
+  if (e.target.id === 'search-form') submitSearch(e.target);
+  else if (e.target.id === 'login-form') submitLoginForm(e.target);
+});
+
+document.getElementById('sidebar-content').addEventListener('input', e => {
+  if (e.target.id === 'search-place') onPlaceInput(e.target);
+});
+
+document.getElementById('sidebar-header-actions').addEventListener('click', e => {
+  const el = e.target.closest('[data-action], [data-nav-tab]');
+  if (!el) return;
+  if (el.dataset.navTab) selectView(el.dataset.navTab);
+  else handleAction(el);
+});
+
+// ---- Modale de connexion -------------------------------------------------------
+const authModal = document.getElementById('auth-modal');
+function openAuthModal() {
+  document.getElementById('auth-modal-body').innerHTML = renderLoginForm('modal');
+  authModal.classList.remove('hidden');
+  authModal.classList.add('flex');
+  setTimeout(() => authModal.querySelector('input[name="username"]')?.focus(), 50);
+}
+function closeAuthModal() {
+  authModal.classList.add('hidden');
+  authModal.classList.remove('flex');
+}
+document.getElementById('auth-modal-close').addEventListener('click', closeAuthModal);
+authModal.addEventListener('click', e => {
+  if (e.target === authModal) return closeAuthModal();
+  const actionEl = e.target.closest('[data-action]');
+  if (actionEl) handleAction(actionEl);
+});
+authModal.addEventListener('submit', async e => {
+  e.preventDefault();
+  await submitLoginForm(e.target);
+  if (accountState.user) closeAuthModal();
+});
+
+// ---- Réglages horaires (heure de départ, rythme) -------------------------------
+const startHourInput = document.getElementById('start-hour-input');
+const paceSelect = document.getElementById('pace-select');
+startHourInput.value = `${String(Math.floor(settings.startHour)).padStart(2, '0')}:${String(Math.round((settings.startHour % 1) * 60)).padStart(2, '0')}`;
+paceSelect.value = settings.pace in PACE_PRESETS ? settings.pace : 'normal';
+startHourInput.addEventListener('change', () => {
+  const [hh, mm] = startHourInput.value.split(':').map(Number);
+  if (Number.isFinite(hh)) {
+    saveSettings({ startHour: hh + (Number.isFinite(mm) ? mm / 60 : 0) });
+    renderWeatherTimeline();
+  }
+});
+paceSelect.addEventListener('change', () => {
+  saveSettings({ pace: paceSelect.value });
+  renderWeatherTimeline();
+});
+document.getElementById('weather-timeline-container').addEventListener('click', e => {
+  if (!currentTimeline?.buckets?.length || !currentWeatherState?.routed) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const km = hoverClientXToKm({
+    clientX: e.clientX,
+    rectLeft: rect.left,
+    width: rect.width,
+    maxKm: currentWeatherState.routed.stats.distanceKm || 1
+  });
+  const b = currentTimeline.buckets.find(x => km >= x.kmStart && km <= x.kmEnd) || null;
+  if (b?.dateISO) {
+    setWeatherMapTime(b.dateISO, b.hour);
+    if (!map.hasLayer(forecastGridLayer)) {
+      forecastGridLayer.addTo(map);
+      showToast('Calque « Météo prévue » activé à cette heure');
+    }
+  }
 });
 
 // Compatibilité globale optionnelle pour inspection / débogage
@@ -1446,5 +2309,9 @@ Object.assign(window, {
   copyGPS
 });
 
-// Démarrage direct sur la boucle Montagne de Lure
+// Démarrage direct sur la boucle Montagne de Lure ; le compte se charge en parallèle
 selectView('lure');
+refreshAccount().then(() => {
+  const loop = getLoopById(currentView);
+  if (loop && currentRoutedData) rerenderDetailActions(loop);
+});

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>7 Boucles Rando 3 Jours & Bivouac (Autour de Pertuis)</title>
+  <title>Hike Planner — randonnées itinérantes, bivouac & météo</title>
 
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
@@ -57,7 +57,7 @@
     #weather-cards-grid {
       box-sizing: border-box;
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(var(--weather-count, 3), minmax(0, 1fr));
       gap: 0.375rem;
       width: 100%;
     }
@@ -73,6 +73,16 @@
         grid-template-columns: var(--weather-cols, repeat(3, minmax(0, 1fr)));
       }
     }
+    .wx-grid-icon { background: transparent; border: 0; }
+    .wx-grid-cell {
+      width: 46px; text-align: center; font: 600 10px/1.15 Inter, sans-serif; color: #0f172a;
+      background: rgba(255, 255, 255, 0.78); border: 1px solid rgba(15, 23, 42, 0.15);
+      border-radius: 8px; padding: 2px 0; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.2);
+    }
+    .wx-grid-temp { font-size: 12px; font-weight: 700; }
+    .wx-grid-wind { color: #334155; }
+    .wx-grid-precip { color: #1d4ed8; }
+    #weather-timeline-container svg text { font-family: Inter, sans-serif; }
   </style>
 </head>
 <body class="bg-slate-100 text-slate-800 h-screen w-screen overflow-hidden flex flex-col md:flex-row">
@@ -120,13 +130,24 @@
     </div>
   </div>
 
+  <!-- Modale de connexion / création de compte -->
+  <div id="auth-modal" class="fixed inset-0 z-[2400] hidden items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-sm w-full overflow-hidden">
+      <div class="px-5 py-3 bg-slate-900 text-white flex items-center justify-between">
+        <h3 class="text-sm font-bold">Mon profil randonnée</h3>
+        <button id="auth-modal-close" type="button" aria-label="Fermer" class="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10">✕</button>
+      </div>
+      <div id="auth-modal-body" class="p-4"></div>
+    </div>
+  </div>
+
   <!-- Bouton mobile pour ouvrir le panneau -->
   <button id="mobile-menu-btn" type="button" aria-label="Ouvrir le menu des randonnées"
     class="md:hidden fixed top-3 left-3 z-[1200] bg-white/95 backdrop-blur text-slate-800 border border-slate-200 shadow-md rounded-xl px-3.5 py-2.5 text-sm font-semibold flex items-center gap-2 active:scale-95 transition">
     <svg class="w-4 h-4 text-emerald-700" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
       <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
     </svg>
-    <span>7 Boucles IGN</span>
+    <span>Randonnées</span>
   </button>
 
   <!-- Overlay mobile -->
@@ -143,8 +164,8 @@
           <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300 bg-emerald-500/20 px-2.5 py-0.5 rounded-full mb-1.5">
             <span>Sentiers Réels • IGN 1:25 000</span>
           </span>
-          <h1 class="text-lg font-bold leading-snug">7 Boucles Rando 3 Jours</h1>
-          <p class="text-xs text-slate-300 mt-0.5">Autonomie & 2 bivouacs autour de Pertuis</p>
+          <h1 class="text-lg font-bold leading-snug">Hike Planner</h1>
+          <p class="text-xs text-slate-300 mt-0.5">Randos itinérantes, bivouacs & météo sur le tracé</p>
         </div>
         <button id="close-sidebar-btn" type="button" aria-label="Fermer le panneau"
           class="md:hidden p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10">
@@ -154,18 +175,31 @@
         </button>
       </div>
 
-      <!-- Bouton Vue Globale -->
-      <div class="mt-3">
-        <button id="btn-view-all" type="button"
-          class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border">
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
-            </svg>
-            <span>Vue globale (7 boucles + Pertuis)</span>
-          </span>
-          <span class="text-[10px] uppercase tracking-wider opacity-85">Carte</span>
-        </button>
+      <div id="sidebar-header-actions">
+        <!-- Compte utilisateur -->
+        <div id="account-box" class="mt-2 flex items-center gap-2 min-h-[26px]"></div>
+
+        <!-- Navigation : recherche / profil / catalogue -->
+        <div class="mt-2 grid grid-cols-2 gap-1.5" data-requires-api>
+          <button type="button" data-nav-tab="search" aria-pressed="false"
+            class="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20">🔎 Rechercher</button>
+          <button type="button" data-nav-tab="mine" aria-pressed="false"
+            class="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20">★ Mes randos</button>
+        </div>
+
+        <!-- Bouton Vue Globale (catalogue) -->
+        <div class="mt-1.5">
+          <button id="btn-view-all" type="button"
+            class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border">
+            <span class="flex items-center gap-2">
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
+              </svg>
+              <span>Catalogue (6 boucles autour de Pertuis)</span>
+            </span>
+            <span class="text-[10px] uppercase tracking-wider opacity-85">Carte</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -268,6 +302,9 @@
           <div id="weather-readout"
             class="hidden max-w-full min-w-0 text-[11px] font-semibold text-emerald-900 bg-emerald-50/90 border border-emerald-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
           </div>
+          <div id="weather-point-readout" aria-live="polite"
+            class="hidden max-w-full min-w-0 text-[11px] font-semibold text-indigo-950 bg-indigo-50/90 border border-indigo-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
+          </div>
         </div>
       </div>
 
@@ -276,8 +313,8 @@
           <svg class="w-6 h-6 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 8-8" />
           </svg>
-          <p class="font-medium text-slate-600">Sélectionnez l'une des 7 boucles pour calculer son tracé sur sentiers réels</p>
-          <p class="text-[11px] text-slate-400">Profil altimétrique synchronisé (km, altitude réelle, pente %, J1/J2/J3)</p>
+          <p class="font-medium text-slate-600">Sélectionnez une randonnée pour afficher son profil et sa météo heure par heure</p>
+          <p class="text-[11px] text-slate-400">Profil altimétrique synchronisé (km, altitude réelle, pente %, jours, météo au point)</p>
         </div>
         <div id="elevation-container" class="hidden relative w-full h-[112px] sm:h-[132px] shrink-0 cursor-crosshair">
           <svg id="elevation-svg" class="w-full h-full overflow-visible"></svg>
@@ -286,6 +323,33 @@
           <div id="weather-status" role="status" aria-live="polite"
             class="hidden text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2"></div>
           <div id="weather-cards-grid"></div>
+          <div id="weather-timeline-wrap" class="hidden w-full flex flex-col gap-1">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-slate-600">
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span class="font-bold uppercase tracking-wide text-slate-700">Météo heure par heure sur le tracé</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-blue-600/60 inline-block"></span>pluie (mm)</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-purple-500/60 inline-block"></span>neige (cm)</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 h-0.5 bg-red-600 inline-block"></span>temp. (°C)</span>
+                <span>↑ vent (km/h)</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <label class="inline-flex items-center gap-1">Départ
+                  <input id="start-hour-input" type="time" step="900" value="08:00"
+                    class="text-[10px] font-semibold border border-slate-300 rounded px-1 py-0.5" /></label>
+                <label class="inline-flex items-center gap-1">Rythme
+                  <select id="pace-select" class="text-[10px] font-semibold border border-slate-300 rounded px-1 py-0.5">
+                    <option value="slow">Tranquille</option>
+                    <option value="normal">Normal</option>
+                    <option value="fast">Rapide</option>
+                  </select></label>
+              </div>
+            </div>
+            <div id="weather-timeline-note" class="hidden text-[10px] text-slate-500 px-1"></div>
+            <div id="weather-timeline-container" class="relative w-full h-[96px] sm:h-[108px] cursor-pointer" title="Cliquez sur une heure pour afficher la carte météo de cette heure">
+              <svg id="weather-timeline-svg" class="w-full h-full overflow-visible"></svg>
+            </div>
+            <div id="weather-map-time" class="text-[10px] text-slate-500 px-1"></div>
+          </div>
         </div>
       </div>
     </section>

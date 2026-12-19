@@ -181,7 +181,10 @@ export function parseOpenMeteoForecast(payload) {
  * Résout la météo des 3 étapes J1/J2/J3 à partir de la Map Open-Meteo et de classifyForecastWindow().
  */
 export function resolveStagesWeather(forecastByDate, stageDates, windowInfo) {
-  const emptyDays = { 1: null, 2: null, 3: null };
+  const dayNums = Array.isArray(stageDates) && stageDates.length > 0
+    ? stageDates.map(s => s.day)
+    : [1, 2, 3];
+  const emptyDays = Object.fromEntries(dayNums.map(d => [d, null]));
   const statusWin = windowInfo?.status ?? 'invalid';
   const minLabel = windowInfo?.minDateISO ? formatDateShortFr(windowInfo.minDateISO) : '';
   const maxLabel = windowInfo?.maxDateISO ? formatDateShortFr(windowInfo.maxDateISO) : '';
@@ -220,8 +223,8 @@ export function resolveStagesWeather(forecastByDate, stageDates, windowInfo) {
     };
   }
 
-  const availableSet = new Set(windowInfo?.availableDays || [1, 2, 3]);
-  const days = { 1: null, 2: null, 3: null };
+  const availableSet = new Set(windowInfo?.availableDays || dayNums);
+  const days = { ...emptyDays };
   const missingPast = [];
   const missingFuture = [];
   const missingData = [];
@@ -257,7 +260,7 @@ export function resolveStagesWeather(forecastByDate, stageDates, windowInfo) {
     }
   }
 
-  if (resolvedCount === 3) {
+  if (resolvedCount === dayNums.length) {
     return { status: 'ok', days, noticeFr: null };
   }
 

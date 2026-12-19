@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -30,6 +31,75 @@ import websocket
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIST_DIR = REPO_ROOT / "dist"
+SERVER_DIR = REPO_ROOT / "server"
+
+E2E_USER = "e2e"
+E2E_PASSWORD = "e2e-password-123"
+
+
+def _fake_search_result(params: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic search result (2-day loop near the chosen place) for E2E tests."""
+    import math as _m
+
+    origin = params.get("origin") or {"lat": 43.6945, "lon": 5.503, "name": "Pertuis"}
+    lat0, lon0 = float(origin["lat"]) + 0.12, float(origin["lon"]) + 0.05
+    days = int(params.get("days", 2) or 2)
+    pts = []
+    n = 120
+    for i in range(n + 1):
+        ang = 2 * _m.pi * i / n
+        pts.append([round(lat0 + 0.05 * _m.cos(ang), 5), round(lon0 + 0.07 * _m.sin(ang), 5),
+                    round(600 + 500 * _m.sin(ang) ** 2)])
+    per = n // days
+    stages = []
+    for d in range(days):
+        seg = pts[d * per : (n + 1) if d == days - 1 else (d + 1) * per + 1]
+        stages.append({"day": d + 1, "color": ["#2563eb", "#ea580c", "#16a34a", "#9333ea"][d % 4],
+                       "title": f"Jour {d + 1} — étape test", "points": seg})
+    ring = [[lon0 + 0.4 * _m.cos(a / 10), lat0 + 0.3 * _m.sin(a / 10)] for a in range(63)]
+    hike = {
+        "schema": 1, "title": "Boucle E2E du Mont Test", "shortName": "Mont Test",
+        "subtitle": "Boucle · départ Testville", "driveTime": "~35 min de " + origin.get("name", "?"),
+        "driveMinutes": 35, "kind": "loop", "color": "#dc2626", "tips": "Correspond au test.",
+        "start": {"name": "Testville", "coords": pts[0], "desc": "Départ test"},
+        "summit": {"name": "Mont Test", "coords": max(pts, key=lambda p: p[2]), "desc": "Sommet"},
+        "bivouacs": [{"num": d + 1, "name": f"Bivouac {d + 1}", "desc": "Source proche",
+                      "color": "#2563eb", "coords": stages[d]["points"][-1]} for d in range(days - 1)],
+        "stages": stages,
+        "stats": {"distanceKm": 37.4, "dPlus": 1500, "dMinus": 1500, "altMin": 600, "altMax": 1100},
+        "source": {"type": "osm", "label": "Itinéraire balisé OSM",
+                   "cls": "bg-emerald-100 text-emerald-800 border-emerald-200"},
+        "search": {"score": 120.5, "reasons": ["Sommets : Mont Test"], "violations": [],
+                   "matches": {"summits": ["Mont Test"], "lakes": [], "waterPoints": 2,
+                               "waterfalls": 0, "bivouacWater": [True] * (days - 1)}},
+        "notes": "",
+    }
+    return {"criteria": {**params, "prefs": {"labels": ["Sommets / panoramas"]}},
+            "isochrone": ring, "isochroneSource": "IGN (temps de route réel)",
+            "results": [hike], "message": None}
+
+
+def start_embedded_api() -> tuple[Any, Any, Path]:
+    """Real hike_server app (temp SQLite, seeded E2E user, fake search) on a free port."""
+    import sys as _sys
+
+    if str(SERVER_DIR) not in _sys.path:
+        _sys.path.insert(0, str(SERVER_DIR))
+    from hike_server.app import make_server as _make_api
+    from hike_server.db import Store as _Store
+
+    tmp = Path(tempfile.mkdtemp(prefix="hike_e2e_api_"))
+    store = _Store(tmp / "e2e.db")
+    store.create_user(E2E_USER, E2E_PASSWORD, "Testeur E2E")
+
+    def runner(params: dict[str, Any], progress: Callable[[str, float], None]) -> dict[str, Any]:
+        progress("Recherche simulée…", 0.5)
+        time.sleep(0.2)
+        return _fake_search_result(params)
+
+    api_server = _make_api("127.0.0.1", 0, store, search_runner=runner)
+    threading.Thread(target=api_server.serve_forever, daemon=True).start()
+    return api_server, store, tmp
 CHROMIUM_BIN = "/usr/bin/chromium"
 PARIS_TZ = ZoneInfo("Europe/Paris")
 
@@ -68,6 +138,8 @@ class DualMountStaticServer:
         self.host = host
         self._lock = threading.Lock()
         self.request_log: list[tuple[str, str, int]] = []
+        self.api_server, self.api_store, self._api_tmp = start_embedded_api()
+        self.api_port = int(self.api_server.server_address[1])
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -101,9 +173,40 @@ class DualMountStaticServer:
                 if method != "HEAD" and body:
                     self.wfile.write(body)
 
+            def _proxy_api(self, method: str, raw_path: str) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else None
+                headers = {
+                    k: v for k, v in self.headers.items()
+                    if k.lower() in ("cookie", "content-type", "x-requested-with", "accept")
+                }
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{outer.api_port}{self.path}",
+                    data=body, method=method, headers=headers,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        status, resp_headers, data = resp.status, resp.headers, resp.read()
+                except urllib.error.HTTPError as exc:
+                    status, resp_headers, data = exc.code, exc.headers, exc.read()
+                extra = {}
+                if resp_headers.get("Set-Cookie"):
+                    extra["Set-Cookie"] = resp_headers["Set-Cookie"]
+                self._send_response_bytes(
+                    method, raw_path, status, data,
+                    resp_headers.get("Content-Type") or "application/json", extra,
+                )
+
             def _handle_request(self, method: str) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 raw_path = urllib.parse.unquote(parsed.path)
+
+                if raw_path.startswith("/api/") or raw_path.startswith("/hike-planner/api/"):
+                    self._proxy_api(method, raw_path)
+                    return
+                if method not in ("GET", "HEAD"):
+                    self._send_response_bytes(method, raw_path, 405, b"Method Not Allowed")
+                    return
 
                 if raw_path == "/hike-planner":
                     self._send_response_bytes(
@@ -159,6 +262,15 @@ class DualMountStaticServer:
             def do_HEAD(self) -> None:
                 self._handle_request("HEAD")
 
+            def do_POST(self) -> None:
+                self._handle_request("POST")
+
+            def do_PUT(self) -> None:
+                self._handle_request("PUT")
+
+            def do_DELETE(self) -> None:
+                self._handle_request("DELETE")
+
         self._server = _ThreadedHTTPServer((host, port), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -185,6 +297,9 @@ class DualMountStaticServer:
             self._server.shutdown()
         finally:
             self._server.server_close()
+            self.api_server.shutdown()
+            self.api_server.server_close()
+            shutil.rmtree(self._api_tmp, ignore_errors=True)
 
     def __enter__(self) -> DualMountStaticServer:
         return self
@@ -667,6 +782,10 @@ def build_open_meteo_payload(
     h_showers: list[float] = []
     h_precip: list[float] = []
     h_snow: list[float] = []
+    h_apparent: list[float] = []
+    h_wind: list[float] = []
+    h_wind_dir: list[float] = []
+    h_gust: list[float] = []
 
     for i in range(16):
         d_iso = add_days_iso(today_iso, i)
@@ -697,6 +816,10 @@ def build_open_meteo_payload(
             h_showers.append(round(sh / 24.0, 2))
             h_precip.append(round(pr / 24.0, 2))
             h_snow.append(round(sn / 24.0, 2))
+            h_apparent.append(round(h_temp[-1] - 3.0, 1))
+            h_wind.append(float(10 + (hr % 6) * 5))  # 10..35 km/h
+            h_wind_dir.append(float((270 + hr * 15) % 360))
+            h_gust.append(float(20 + (hr % 6) * 9))
 
     return {
         "latitude": lat,
@@ -737,6 +860,10 @@ def build_open_meteo_payload(
         },
         "hourly": {
             "time": hourly_times,
+            "apparent_temperature": h_apparent,
+            "wind_speed_10m": h_wind,
+            "wind_direction_10m": h_wind_dir,
+            "wind_gusts_10m": h_gust,
             "temperature_2m": h_temp,
             "cloud_cover": h_cloud,
             "rain": h_rain,

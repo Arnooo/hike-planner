@@ -1,8 +1,8 @@
 {
   "name": "hike-planner",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Planificateur de randonnées 3 jours & bivouac autour de Pertuis (IGN / OpenTopoMap / Open-Meteo)",
+  "description": "Hike Planner : recherche de randonnées itinérantes (temps de route, jours, km/j, D+/j), profils utilisateurs et météo heure par heure sur le tracé (IGN / OSM / Open-Meteo)",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -10,7 +10,10 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test:unit": "node --test tests/unit/*.test.js",
+    "test:server": "cd server && python3 -m unittest discover -s tests -t .",
     "test:e2e": "python3 tests/e2e/run_e2e.py",
-    "test": "npm run test:unit"
+    "test": "npm run test:unit && npm run test:server",
+    "serve": "cd server && python3 -m hike_server --db ../data/hike_planner.db serve --static ../dist --port 8790",
+    "export:catalogue": "node scripts/export-catalogue.mjs"
   }
 }

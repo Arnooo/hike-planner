@@ -9,10 +9,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -22,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cdp_helper import (
     DIST_DIR,
+    E2E_PASSWORD,
+    E2E_USER,
     ChromiumCDP,
     DualMountStaticServer,
     add_days_iso,
@@ -2082,6 +2087,256 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
 # TEST REGISTRY & CLI RUNNER
 # =========================================================================
 
+# =========================================================================
+# TIER 6 — GENERIC TOOL: ACCOUNTS & PERSISTENCE, SEARCH, N-DAY HIKES,
+#          HOURLY TRACK WEATHER, WEATHER MAP LAYERS
+# =========================================================================
+
+def _login_via_modal(cdp: ChromiumCDP, user: str = E2E_USER, password: str = E2E_PASSWORD) -> None:
+    cdp.wait_for_js("document.querySelector('#account-box [data-action=\"open-login\"]')", timeout=10)
+    cdp.eval_js("document.querySelector('#account-box [data-action=\"open-login\"]').click()")
+    cdp.wait_for_js("document.querySelector('#auth-modal form input[name=\"username\"]')")
+    cdp.eval_js(
+        "(() => { const f = document.querySelector('#auth-modal form');"
+        f" f.username.value = {json.dumps(user)}; f.password.value = {json.dumps(password)};"
+        " f.requestSubmit(); })()"
+    )
+    cdp.wait_for_js("document.getElementById('account-name') !== null", timeout=10)
+
+
+def t6_01_accounts_and_per_user_persistence(srv: DualMountStaticServer) -> None:
+    today_iso = today_paris_iso()
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_subpath)
+        wait_lure_ready(cdp)
+        # anonymous: save requires a login, "Mes randos" shows the login form
+        cdp.wait_for_js("document.querySelector('#hike-actions [data-action=\"open-login\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.getElementById('login-form') !== null")
+        # wrong password -> visible error, no session
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('login-form'); f.username.value = 'e2e';"
+            " f.password.value = 'not-the-password'; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("!document.getElementById('login-error').classList.contains('hidden')")
+        assert "incorrect" in cdp.eval_js("document.getElementById('login-error').textContent")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('login-form'); f.username.value = 'e2e';"
+            f" f.password.value = {json.dumps(E2E_PASSWORD)}; f.requestSubmit(); }})()"
+        )
+        cdp.wait_for_js("document.getElementById('saved-hikes-list') !== null", timeout=10)
+        assert cdp.eval_js("document.querySelectorAll('.saved-hike-card').length") == 0
+        # save the catalogue loop "Montagne de Lure"
+        cdp.eval_js("selectView('lure')")
+        cdp.wait_for_js("document.querySelector('[data-action=\"save-hike\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-action=\"save-hike\"]').click()")
+        cdp.wait_for_js("document.querySelector('#hike-actions [data-action=\"delete-hike\"]')", timeout=10)
+        assert_no_js_errors(cdp)
+
+    # New browser profile, same server: the hike is stored server-side for this user
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        _login_via_modal(cdp)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.saved-hike-card').length === 1", timeout=10)
+        assert "Montagne de Lure" in cdp.eval_js("document.querySelector('.saved-hike-card').textContent")
+        cdp.eval_js("document.querySelector('.saved-hike-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Enregistrée dans le profil')", timeout=15)
+        cdp.wait_for_js("document.querySelectorAll('#elevation-svg path').length >= 6", timeout=15)
+        # saved hikes render from stored geometry: no routing call
+        assert cdp.eval_js("document.querySelectorAll('#sidebar-content [data-action=\"zoom-stage\"]').length") == 3
+        assert_no_js_errors(cdp)
+
+    # Another user does not see Arnaud's... e2e user's hikes
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelector('#login-form [data-action=\"toggle-register\"]')")
+        cdp.eval_js("document.querySelector('#login-form [data-action=\"toggle-register\"]').click()")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('login-form'); f.username.value = 'other-user';"
+            " f.password.value = 'other-password-1'; f.display_name.value = 'Autre'; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.getElementById('account-name')?.textContent === 'Autre'", timeout=10)
+        cdp.wait_for_js("document.getElementById('saved-hikes-list') !== null", timeout=10)
+        assert cdp.eval_js("document.querySelectorAll('.saved-hike-card').length") == 0
+        # logout clears the session
+        cdp.eval_js("document.querySelector('#account-box [data-action=\"logout\"]').click()")
+        cdp.wait_for_js("document.querySelector('#account-box [data-action=\"open-login\"]') !== null", timeout=10)
+        assert_no_js_errors(cdp)
+
+
+def t6_02_search_flow_n_day_result_and_save(srv: DualMountStaticServer) -> None:
+    today_iso = today_paris_iso()
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_subpath)
+        wait_lure_ready(cdp)
+        _login_via_modal(cdp)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        assert cdp.eval_js("document.getElementById('search-place').value") == "Pertuis"
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('search-form'); f.days.value = '2';"
+            " f.maxKmDay.value = '20'; f.description.value = 'boucle avec sommet';"
+            " f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.getElementById('search-progress') !== null || document.querySelector('.search-result-card')", timeout=10)
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1", timeout=20)
+        card = cdp.eval_js("document.querySelector('.search-result-card').textContent")
+        assert "Boucle E2E du Mont Test" in card and "2 j" in card and "35 min" in card, card
+        # isochrone polygon + result track drawn on the map
+        n_paths = cdp.eval_js("document.querySelectorAll('.leaflet-overlay-pane path').length")
+        assert n_paths >= 3, f"isochrone + result track expected on the map, got {n_paths} paths"
+        cdp.eval_js("document.querySelector('.search-result-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Pourquoi cette proposition')", timeout=15)
+        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 2", timeout=15)
+        detail = cdp.eval_js(
+            """(() => ({
+              stages: document.querySelectorAll('#sidebar-content [data-action="zoom-stage"]').length,
+              bivouacs: document.querySelectorAll('#sidebar-content [data-action="focus-bivouac"]').length,
+              back: document.querySelector('#sidebar-content [data-view-id="search"]')?.textContent || '',
+              preview: document.querySelectorAll('#date-range-preview > span').length
+            }))()"""
+        )
+        # N-day date preview follows the hike length
+        assert detail == {"stages": 2, "bivouacs": 1, "back": detail["back"], "preview": 2}, detail
+        assert "Résultats" in detail["back"], detail
+        cdp.eval_js("document.querySelector('[data-action=\"save-hike\"]').click()")
+        cdp.wait_for_js("document.querySelector('#hike-actions [data-action=\"delete-hike\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("[...document.querySelectorAll('.saved-hike-card')].some(c => c.textContent.includes('Mont Test'))", timeout=10)
+        # back to the search tab keeps the last results
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1")
+        assert_no_js_errors(cdp)
+
+
+def t6_03_hourly_track_weather_timeline_and_exact_hover(srv: DualMountStaticServer) -> None:
+    today_iso = today_paris_iso()
+    om_urls: list[str] = []
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso, open_meteo_urls=om_urls)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3", timeout=15)
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(om_urls[-1]).query)
+        lats = q["latitude"][0].split(",")
+        assert 6 <= len(lats) <= 17, f"one request: reference + track samples, got {len(lats)} positions"
+        assert len(q["elevation"][0].split(",")) == len(lats)
+        assert "wind_direction_10m" in q["hourly"][0] and q["forecast_days"] == ["16"]
+        chart = cdp.eval_js(
+            """(() => ({
+              winds: document.querySelectorAll('#weather-timeline-svg .wx-wind').length,
+              nights: document.querySelectorAll('#weather-timeline-svg .wx-night').length,
+              bars: document.querySelectorAll('#weather-timeline-svg .wx-rain, #weather-timeline-svg .wx-snow').length,
+              durations: [...document.querySelectorAll('[data-stage-duration-day]')].map(e => e.textContent)
+            }))()"""
+        )
+        assert chart["winds"] >= 10 and chart["nights"] == 2 and chart["bars"] >= 5, chart
+        assert all(re.match(r"^\d+h\d\d \(08:00 → \d\d:\d\d\)$", d) for d in chart["durations"]), chart
+        # exact weather on hover: time of passage, altitude, temperature, wind
+        hover_elevation_fraction(cdp, 0.5)
+        pt = cdp.eval_js("document.getElementById('weather-point-readout').textContent")
+        assert re.search(r"J2 \d\d:\d\d · [\d\s ]+ m · -?\d+,\d °C", pt) and "vent" in pt, pt
+        # starting later shifts every passage time; pace changes durations
+        before = cdp.eval_js("document.querySelector('[data-stage-duration-day=\"1\"]').textContent")
+        cdp.eval_js(
+            "(() => { const i = document.getElementById('start-hour-input'); i.value = '10:30';"
+            " i.dispatchEvent(new Event('change')); })()"
+        )
+        cdp.wait_for_js("document.querySelector('[data-stage-duration-day=\"1\"]').textContent.includes('(10:30')")
+        cdp.eval_js(
+            "(() => { const s = document.getElementById('pace-select'); s.value = 'slow';"
+            " s.dispatchEvent(new Event('change')); })()"
+        )
+        after = cdp.eval_js("document.querySelector('[data-stage-duration-day=\"1\"]').textContent")
+        assert after != before and after.startswith(tuple("0123456789")), (before, after)
+        # settings persist across reloads
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        assert cdp.eval_js("document.getElementById('start-hour-input').value") == "10:30"
+        assert cdp.eval_js("document.getElementById('pace-select').value") == "slow"
+        assert_no_js_errors(cdp)
+
+
+def t6_04_weather_map_layers(srv: DualMountStaticServer) -> None:
+    today_iso = today_paris_iso()
+    grid_urls: list[str] = []
+    payload = build_open_meteo_payload(today_iso)
+    radar_index = {
+        "version": "2.0", "generated": 1, "host": "https://tilecache.rainviewer.com",
+        "radar": {"past": [{"time": 1766170800, "path": "/v2/radar/1766170800"}], "nowcast": []},
+    }
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+
+    def handler(client: ChromiumCDP, params: dict) -> None:
+        url = params["request"]["url"]
+        req_id = params["requestId"]
+        if "api.open-meteo.com" in url:
+            if "start_date=" in url:
+                grid_urls.append(url)
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                n = len(q["latitude"][0].split(","))
+                client.fulfill_json(req_id, [payload] * n)
+            else:
+                client.fulfill_json(req_id, payload)
+        elif "weather-maps.json" in url:
+            client.fulfill_json(req_id, radar_index)
+        elif "tilecache.rainviewer.com" in url:
+            client._send_async("Fetch.fulfillRequest", {
+                "requestId": req_id, "responseCode": 200,
+                "responseHeaders": [{"name": "Content-Type", "value": "image/png"}],
+                "body": base64.b64encode(png_1x1).decode("ascii"),
+            })
+        elif "brouter.de" in url:
+            client.fulfill_json(req_id, build_brouter_geojson(SAMPLE_BROUTER_PTS))
+        else:
+            client.continue_request(req_id)
+
+    with ChromiumCDP() as cdp:
+        cdp.set_fetch_routes(
+            [
+                {"urlPattern": "*api.open-meteo.com*", "requestStage": "Request"},
+                {"urlPattern": "*rainviewer.com*", "requestStage": "Request"},
+                {"urlPattern": "*brouter.de*", "requestStage": "Request"},
+            ],
+            handler,
+        )
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3", timeout=15)
+        overlays = cdp.eval_js("[...document.querySelectorAll('.leaflet-control-layers-overlays label')].map(l => l.textContent.trim())")
+        assert any("Météo prévue" in o for o in overlays) and any("Radar pluie" in o for o in overlays), overlays
+        # clicking an hour of the timeline enables the forecast grid at that hour
+        rect = cdp.eval_js("(() => { const b = document.getElementById('weather-timeline-container').getBoundingClientRect(); return [b.left, b.top, b.width, b.height]; })()")
+        x = rect[0] + 42 + (rect[2] - 56) * 0.55
+        y = rect[1] + rect[3] / 2
+        for t in ("mousePressed", "mouseReleased"):
+            cdp.call("Input.dispatchMouseEvent", {"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})
+        cdp.wait_for_js("document.querySelectorAll('.wx-grid-cell').length === 35", timeout=15)
+        label = cdp.eval_js("document.getElementById('weather-map-time').textContent")
+        assert "Carte météo :" in label and re.search(r"\d\dh$", label), label
+        # 55 % of the Lure track falls on day 2 (J1 covers the first ~10 km of 40)
+        assert grid_urls and f"start_date={add_days_iso(today_iso, 2)}" in grid_urls[-1], grid_urls
+        # radar overlay loads the latest RainViewer frame as tiles
+        cdp.eval_js(
+            "[...document.querySelectorAll('.leaflet-control-layers-overlays label')]"
+            ".find(l => l.textContent.includes('Radar pluie')).querySelector('input').click()"
+        )
+        cdp.wait_for_js("[...document.querySelectorAll('.leaflet-tile')].some(t => t.src.includes('tilecache.rainviewer.com/v2/radar/1766170800'))", timeout=15)
+        assert_no_js_errors(cdp)
+
+
 TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     # Tier 1 (26)
     (1, "T1-1A-01", t1_1a_01_dist_relative_paths),
@@ -2156,12 +2411,16 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (5, "T5-03", t5_03_corrupted_session_storage_cache_recovery),
     (5, "T5-04", t5_04_collapsed_panel_asymmetric_loop_weather_cols),
     (5, "T5-05", t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup),
+    (6, "T6-01", t6_01_accounts_and_per_user_persistence),
+    (6, "T6-02", t6_02_search_flow_n_day_result_and_save),
+    (6, "T6-03", t6_03_hourly_track_weather_timeline_and_exact_hover),
+    (6, "T6-04", t6_04_weather_map_layers),
 ]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run hike-planner opaque-box E2E tests (Tiers 1-5)")
-    parser.add_argument("--tier", choices=["1", "2", "3", "4", "5", "all"], default="all", help="Tier to execute")
+    parser = argparse.ArgumentParser(description="Run hike-planner opaque-box E2E tests (Tiers 1-6)")
+    parser.add_argument("--tier", choices=["1", "2", "3", "4", "5", "6", "all"], default="all", help="Tier to execute")
     parser.add_argument("--filter", default="", help="Run only tests whose ID contains this substring")
     args = parser.parse_args()
 

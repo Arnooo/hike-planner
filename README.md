@@ -1,54 +1,110 @@
-# Boucles Rando 3 Jours & Bivouac (Autour de Pertuis)
+# Hike Planner — randonnées itinérantes, bivouacs & météo sur le tracé
 
-Planificateur de randonnées en autonomie (3 jours / 2 bivouacs) autour de Pertuis — carte Leaflet 1.9.4, fonds IGN (SCAN 25, Plan IGN v2, Satellite) & OpenTopoMap, routage sentiers réels (trace Géoportail pour la Montagne de Lure, BRouter → IGN BD TOPO + RGE Alti → fallback), profil altimétrique SVG interactif synchronisé, export GPX 1.1 et prévisions météo Open-Meteo (J1 / J2 / J3).
+Outil générique de planification de randonnées multi-jours, servi sous
+`https://arnaud.joubel.ovh/hike-planner/` :
 
-## Structure du projet
+- **Rechercher** : choisir un lieu (géocodage IGN, position GPS ou clic sur la carte) et trouver
+  des randonnées accessibles en **X minutes de voiture** (isochrone IGN réel), selon des critères :
+  **nombre de jours, km max / jour, D+ max / jour**, et une **courte description** de ce que l'on
+  cherche (« boucle sauvage avec sommets et un lac, bivouac près d'une source »…).
+- **Mes randos** : comptes utilisateurs ; chaque randonnée intéressante s'enregistre dans le
+  **profil** de l'utilisateur (persistance côté serveur, SQLite).
+- **Catalogue** : les 6 boucles de 3 jours autour de Pertuis (aussi importées dans le profil Arnaud).
+- **Météo heure par heure sur le tracé** : histogramme pluie / neige, courbe de température, vent
+  (direction + force), nuits au bivouac ; au survol du profil, météo **exacte au point** (heure de
+  passage estimée, position, altitude) ; **calques météo** sur la carte (prévision Open-Meteo à
+  l'heure choisie, radar RainViewer).
+
+Carte Leaflet 1.9.4, fonds IGN (SCAN 25, Plan IGN v2, Satellite) & OpenTopoMap, profil
+altimétrique SVG interactif, export GPX 1.1.
+
+## Architecture
 
 ```text
 hike-planner/
-├── scripts/
-│   └── build.mjs         # Build statique src/ -> dist/ (in-place, 0755/0644)
-├── src/
-│   ├── index.html        # Point d'entrée HTML (chemins relatifs ./)
+├── src/                      # Frontend statique (ES modules, sans build tool)
+│   ├── index.html
 │   └── js/
-│       ├── loops.js      # Coordonnées & définition des boucles
-│       ├── geo.js        # Géométrie Haversine, stats, profil SVG, GPX 1.1
-│       └── app.js        # Carte Leaflet, routage, UI & interactions
-├── dist/                 # Sortie statique générée (ignorée par Git)
-└── tests/
-    ├── unit/             # Tests unitaires Node (node:test)
-    └── e2e/              # Tests navigateur headless (CDP)
+│       ├── app.js            # Carte, vues (recherche, profil, catalogue, détail), UI
+│       ├── api.js            # Client de l'API (./api/), géocodage IGN
+│       ├── hikes.js          # Modèle « randonnée » N jours (document ⇄ vue)
+│       ├── loops.js          # Catalogue intégré (6 boucles autour de Pertuis)
+│       ├── routing.js        # Routage BRouter → IGN BD TOPO + RGE Alti (sans DOM)
+│       ├── geo.js            # Géométrie, stats, profil SVG, GPX 1.1
+│       ├── dates.js          # Dates J1..JN (Europe/Paris, horizon 16 jours)
+│       ├── weather.js        # Open-Meteo : prévisions journalières par étape
+│       ├── timing.js         # Horaires de marche (DIN 33466, heure de départ, rythme)
+│       ├── trackweather.js   # Météo le long du tracé (échantillons, interpolation, altitude)
+│       ├── weatherchart.js   # Graphique météo heure par heure (SVG)
+│       └── weathermap.js     # Calques carte : grille Open-Meteo, radar RainViewer
+├── server/                   # Backend Python 3.11, bibliothèque standard uniquement
+│   ├── hike_server/
+│   │   ├── app.py            # API HTTP : comptes, randonnées par utilisateur, recherches
+│   │   ├── db.py             # SQLite (users, sessions, hikes), PBKDF2, validation
+│   │   ├── search.py         # Moteur de recherche (isochrone, OSM, BRouter, IGN)
+│   │   ├── prefs.py          # Interprétation de la description libre (FR/EN)
+│   │   └── geo.py            # Géométrie (Haversine, Mercator, polygones)
+│   ├── seed/catalogue-hikes.json   # Catalogue routé, importable dans un profil
+│   └── tests/                # unittest (hors ligne)
+├── scripts/                  # build.mjs, export-catalogue.mjs
+├── deploy/hike-planner-api.service
+└── tests/                    # unit (node:test) + e2e (Chromium CDP, backend embarqué)
 ```
+
+### Moteur de recherche (`server/hike_server/search.py`)
+
+1. **Isochrone voiture** IGN Géoplateforme (Valhalla) autour du lieu — repli sur un rayon approché.
+2. **Itinéraires balisés OSM** (GR, GRP, PR) dans la zone via l'API Waymarked Trails (par tuiles).
+3. **Candidats** : boucles entières, sections de GR calibrées sur les critères, sections refermées
+   en boucle par d'autres sentiers (BRouter) si l'on veut une boucle, boucles générées autour des
+   sommets (IGN BD TOPO) avec BRouter.
+4. **Altitude** IGN RGE Alti, **découpage en N jours** à effort égal (km + D+/100), contrôle des
+   maxima km/jour et D+/jour.
+5. **Enrichissement** IGN BD TOPO (sommets, lacs, points d'eau près des bivouacs), **temps de route
+   réel** (itinéraire IGN), commune de départ, **score** (critères + description) et classement.
+
+### API (`/hike-planner/api/`)
+
+| Méthode | Chemin | Rôle |
+|---|---|---|
+| GET | `me` | utilisateur connecté, inscriptions ouvertes ? |
+| POST | `auth/login`, `auth/register`, `auth/logout`, `auth/password` | comptes (cookie de session HttpOnly, SameSite=Lax, Secure) |
+| GET / POST | `hikes` | lister / enregistrer les randonnées de l'utilisateur |
+| GET / PUT / DELETE | `hikes/{id}` | détail / modifier / retirer |
+| POST | `search` | lancer une recherche (tâche asynchrone) |
+| GET | `search/{job}` | progression et résultats |
+
+Les requêtes modifiantes exigent l'en-tête `X-Requested-With: hike-planner` (anti-CSRF).
+Connexions et inscriptions sont limitées par IP.
 
 ## Prérequis
 
-- **Node.js >= 22.0.0** (aucune dépendance npm requise)
-- **Python 3.11+ & Chromium** (pour les tests E2E)
-
-Dans un shell non-interactif où NVM n'est pas chargé :
-
-```bash
-export PATH="/home/debian/.nvm/versions/node/v22.17.0/bin:$PATH"
-```
+- **Node.js >= 22** (aucune dépendance npm) — dans un shell sans NVM :
+  `export PATH="/home/debian/.nvm/versions/node/v22.17.0/bin:$PATH"`
+- **Python 3.11+** (bibliothèque standard) & **Chromium** (tests E2E)
 
 ## Commandes
 
 ```bash
-# Construire dist/ depuis src/
-npm run build
+npm run build          # src/ -> dist/
+npm test               # tests unitaires JS + backend
+npm run test:e2e       # 72 tests navigateur (Tiers 1-6), backend embarqué
+npm run serve          # API + dist/ en local sur http://127.0.0.1:8790/hike-planner/
 
-# Lancer les tests unitaires
-npm test
-# ou
-npm run test:unit
-
-# Prévisualiser localement à la racine
-python3 -m http.server 8080 --directory dist
-
-# Lancer les tests E2E (lorsque tests/e2e/ est présent)
-npm run test:e2e
+# Comptes et randonnées (mot de passe lu sur stdin)
+cd server
+python3 -m hike_server --db ../data/hike_planner.db create-user alice --display-name Alice < pw.txt
+python3 -m hike_server --db ../data/hike_planner.db set-password arnaud < pw.txt
+python3 -m hike_server --db ../data/hike_planner.db import-hikes arnaud seed/catalogue-hikes.json --replace-titles
+python3 -m hike_server --db ../data/hike_planner.db list-hikes arnaud
 ```
 
-## Déploiement sous chemin `/hike-planner/`
+## Déploiement (VPS)
 
-Tous les imports et ressources utilisent des chemins strictement relatifs (`./`), permettant de servir `dist/` indifféremment à la racine (`/`) ou sous `/hike-planner/` via montage Nginx en lecture seule (`dist/ -> /var/www/hike-planner:ro`).
+- Frontend : `dist/` monté en lecture seule dans `nginx-proxy` (`/var/www/hike-planner`).
+- API : `deploy/hike-planner-api.service` (systemd), écoute `192.168.32.1:8790`, base
+  `data/hike_planner.db` ; nginx proxifie `location ^~ /hike-planner/api/`.
+- Inscriptions : `HIKE_ALLOW_SIGNUP=1` (200 comptes max) ; `0` pour les fermer.
+
+Tous les chemins frontend sont relatifs (`./`) : l'app fonctionne à la racine comme sous
+`/hike-planner/`. Sans API (hébergement purement statique), le catalogue reste utilisable.

@@ -24,6 +24,11 @@ No npm packages, Playwright, or Puppeteer binaries are installed or required. Al
 | F8 | Open-Meteo Client & Caching | `/v1/forecast` query contract (`forecast_days=16`, `elevation`, `timezone=auto`, `daily`, `hourly`), `rain_sum + showers_sum` aggregation, rounded `(lat, lon, elev)` session caching (request-count assertions), stale response race guard, HTTP 500 & offline error handling |
 | F9 | Weather Band & Hover Sync | `#weather-band` inside `#elevation-body` directly below `#elevation-container`, 3 `.weather-day-card[data-day="1|2|3"]` columns aligned (`padLeft=42`, `padRight=14`) proportionally to `[km1, km2-km1, maxKm-km2]`, `#weather-status` French notices (past, partial `today+14`, `>16d`, API error, global view), synchronized hover/touch weather readout + active day highlight |
 
+| F10 | Accounts & Per-User Persistence (Tier 6) | Login modal / inline form, wrong-password error, register, logout, save a catalogue loop, server-side persistence across browser profiles, isolation between users |
+| F11 | Hike Search & N-Day Hikes (Tier 6) | Search form (place, drive time, days, km/day, D+/day, description), async job progress, isochrone + result tracks on the map, 2-day result (2 stages, 1 bivouac, 2 weather cards, 2-day date preview), save result, results kept across tabs |
+| F12 | Hourly Track Weather (Tier 6) | Single combined Open-Meteo call (reference + ≤ 16 track samples, `elevation` per position), rain/snow bars, temperature curve, wind arrows, bivouac nights, DIN 33466 stage durations, exact point weather on hover, start hour / pace settings persisted |
+| F13 | Weather Map Layers (Tier 6) | Overlays in the layer control, timeline click → Open-Meteo forecast grid (35 cells) at that hour/date, RainViewer radar tiles |
+
 ---
 
 ## 3. Dual-Mount Local HTTP Test Server (`DualMountStaticServer`)
@@ -95,3 +100,14 @@ Implemented in `tests/e2e/cdp_helper.py` using `http.server.ThreadingHTTPServer`
 4. **`T5-04` (Collapsed Panel Asymmetric Loop `--weather-cols` Guard):** Collapses `#elevation-panel` on `lure`, switches to `digne` with asymmetric mocked `~1/20/1 km` stages, verifies `--weather-cols` updates immediately while collapsed and aligns with SVG strokes after expand.
 5. **`T5-05` (`weatherInFlight` Dedup + `#mobile-date-btn` + `#ign-modal-close-x` + Layers + Global Popup CTA):** Verifies slow Open-Meteo request deduplicates across rapid date shifts (`om_calls === 1`), `#ign-modal-close-x` closes modal, `Plan IGN v2` / `IGN Satellite` layer switching updates `#layer-name-text`, global map marker popup `"Tracer sur sentiers réels →"` loads loop, and `#mobile-date-btn` opens drawer and focuses `#start-date-input` at `390x844`.
 
+
+
+---
+
+## Embedded API backend (Tier 6)
+
+`DualMountStaticServer` now starts the real `server/hike_server` app on a free port with a temporary
+SQLite database, a seeded user (`E2E_USER` / `E2E_PASSWORD`) and a deterministic fake search runner
+(`_fake_search_result`: a 2-day loop near the chosen place). Requests to `/api/*` and
+`/hike-planner/api/*` are proxied same-origin (cookies, `X-Requested-With`, status codes and
+`Set-Cookie` are forwarded), so the frontend talks to the backend exactly as behind nginx.
