@@ -54,6 +54,25 @@
     .animate-spin-fast {
       animation: spin 0.75s linear infinite;
     }
+    #weather-cards-grid {
+      box-sizing: border-box;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.375rem;
+      width: 100%;
+    }
+    .weather-day-card {
+      box-sizing: border-box;
+      min-width: 0;
+    }
+    @media (min-width: 640px) {
+      #weather-cards-grid {
+        padding-left: 42px;
+        padding-right: 14px;
+        gap: 0;
+        grid-template-columns: var(--weather-cols, repeat(3, minmax(0, 1fr)));
+      }
+    }
   </style>
 </head>
 <body class="bg-slate-100 text-slate-800 h-screen w-screen overflow-hidden flex flex-col md:flex-row">
@@ -150,8 +169,17 @@
       </div>
     </div>
 
-    <!-- Extension point M2: sélecteur de date persistant (hors #sidebar-content) -->
-    <div id="date-selector-bar" class="hidden"></div>
+    <!-- Sélecteur de date de départ J1 (persistant hors #sidebar-content) -->
+    <div id="date-selector-bar" class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 shrink-0">
+      <div class="flex items-center justify-between gap-2">
+        <label for="start-date-input" class="text-[11px] font-bold uppercase tracking-wider text-slate-600 shrink-0">
+          Départ (J1)
+        </label>
+        <input id="start-date-input" type="date"
+          class="min-w-0 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg px-2.5 py-1 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 outline-none" />
+      </div>
+      <div id="date-range-preview" class="mt-1.5 flex items-center justify-between gap-1 text-[10px] font-medium text-slate-600"></div>
+    </div>
 
     <!-- Contenu dynamique du panneau -->
     <div id="sidebar-content" class="flex-1 overflow-y-auto custom-scroll p-4 space-y-3.5">
@@ -215,36 +243,50 @@
       </div>
     </div>
 
-    <!-- Panneau Profil Altimétrique interactif (repliable) -->
-    <section id="elevation-panel" class="bg-white border-t border-slate-200 flex flex-col shrink-0 z-20 select-none">
-      <div class="px-3 sm:px-5 py-2 flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70">
+    <!-- Panneau Profil Altimétrique + Météo J1/J2/J3 (repliable) -->
+    <section id="elevation-panel" class="bg-white border-t border-slate-200 flex flex-col shrink-0 z-20 select-none w-full max-w-full min-w-0 overflow-hidden">
+      <div class="px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-slate-100 bg-slate-50/70">
         <div class="flex items-center gap-2 min-w-0">
           <button id="toggle-elev-btn" type="button"
-            class="p-1 rounded-lg hover:bg-slate-200/70 text-slate-600 transition" title="Replier / Déplier le profil">
+            class="p-1 rounded-lg hover:bg-slate-200/70 text-slate-600 transition shrink-0" title="Replier / Déplier le profil">
             <svg id="toggle-elev-icon" class="w-4 h-4 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
             </svg>
           </button>
-          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide shrink-0">Profil altimétrique</span>
-          <span class="hidden md:inline text-[11px] text-slate-400 truncate">• Survolez pour déplacer le curseur sur le sentier</span>
+          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide truncate">Profil altimétrique</span>
+          <button id="mobile-date-btn" type="button" title="Modifier la date de départ"
+            class="md:hidden inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
+            <span id="mobile-date-btn-label">J1–J3</span>
+          </button>
+          <span class="hidden lg:inline text-[11px] text-slate-400 truncate">• Survolez pour déplacer le curseur sur le sentier</span>
         </div>
-        <div id="elev-readout" class="text-xs font-semibold text-slate-700 bg-white border border-slate-200 px-2.5 py-0.5 rounded-lg shrink-0">
-          Sélectionnez une boucle
+        <div class="w-full sm:w-auto flex flex-wrap items-center sm:justify-end gap-1.5 min-w-0 max-w-full">
+          <div id="elev-readout"
+            class="max-w-full min-w-0 text-[11px] sm:text-xs font-semibold text-slate-700 bg-white border border-slate-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
+            Sélectionnez une boucle
+          </div>
+          <div id="weather-readout"
+            class="hidden max-w-full min-w-0 text-[11px] font-semibold text-emerald-900 bg-emerald-50/90 border border-emerald-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
+          </div>
         </div>
       </div>
 
-      <div id="elevation-body" class="h-[150px] sm:h-[168px] px-3 sm:px-5 py-2 relative">
-        <div id="elevation-empty" class="w-full h-full flex flex-col items-center justify-center text-center text-slate-500 text-xs gap-1">
+      <div id="elevation-body" class="px-3 sm:px-5 py-2 relative flex flex-col gap-1.5">
+        <div id="elevation-empty" class="w-full h-[134px] sm:h-[152px] flex flex-col items-center justify-center text-center text-slate-500 text-xs gap-1">
           <svg class="w-6 h-6 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 8-8" />
           </svg>
           <p class="font-medium text-slate-600">Sélectionnez l'une des 7 boucles pour calculer son tracé sur sentiers réels</p>
           <p class="text-[11px] text-slate-400">Profil altimétrique synchronisé (km, altitude réelle, pente %, J1/J2/J3)</p>
         </div>
-        <div id="elevation-container" class="hidden relative w-full h-full cursor-crosshair">
+        <div id="elevation-container" class="hidden relative w-full h-[112px] sm:h-[132px] shrink-0 cursor-crosshair">
           <svg id="elevation-svg" class="w-full h-full overflow-visible"></svg>
         </div>
-        <!-- Extension point M2: #weather-band -->
+        <div id="weather-band" class="hidden w-full shrink-0 flex flex-col gap-1.5">
+          <div id="weather-status" role="status" aria-live="polite"
+            class="hidden text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2"></div>
+          <div id="weather-cards-grid"></div>
+        </div>
       </div>
     </section>
   </main>

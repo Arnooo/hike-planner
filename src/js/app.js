@@ -12,6 +12,18 @@ import {
   buildGpxXml,
   getGpxFilename
 } from './geo.js';
+import {
+  getTodayParisISO,
+  mapStageDates,
+  classifyForecastWindow
+} from './dates.js';
+import {
+  buildOpenMeteoUrl,
+  getWeatherCacheKey,
+  parseOpenMeteoForecast,
+  resolveStagesWeather,
+  formatHoverWeatherText
+} from './weather.js';
 
 // =========================================================================
 // 1. MOTEUR DE ROUTAGE SUR SENTIERS RÉELS (BRouter -> IGN -> Fallback)
@@ -81,6 +93,26 @@ async function routeSegmentIGN(waypointsLatLon) {
   return sampled.map(c => [c[1], c[0], 500]);
 }
 
+function isValidCachedRoute(parsed) {
+  return Boolean(
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray(parsed.stages) &&
+    parsed.stages.length === 3 &&
+    parsed.stages.every(
+      s => s && Array.isArray(s.points) && s.points.length >= 2 && s.stats && typeof s.stats.distanceKm === 'number'
+    ) &&
+    Array.isArray(parsed.profile) &&
+    parsed.profile.length >= 2 &&
+    parsed.stats &&
+    typeof parsed.stats.distanceKm === 'number' &&
+    Array.isArray(parsed.bivouacSnapped) &&
+    parsed.bivouacSnapped.length === 2 &&
+    parsed.summitSnapped &&
+    Array.isArray(parsed.summitSnapped.coords)
+  );
+}
+
 async function computeLoopRoute(loop) {
   if (routeCache.has(loop.id)) return routeCache.get(loop.id);
 
@@ -88,8 +120,11 @@ async function computeLoopRoute(loop) {
     const saved = sessionStorage.getItem(CACHE_PREFIX + loop.id);
     if (saved) {
       const parsed = JSON.parse(saved);
-      routeCache.set(loop.id, parsed);
-      return parsed;
+      if (isValidCachedRoute(parsed)) {
+        routeCache.set(loop.id, parsed);
+        return parsed;
+      }
+      sessionStorage.removeItem(CACHE_PREFIX + loop.id);
     }
   } catch (_) {}
 
@@ -298,6 +333,417 @@ let activeBivouacMarkers = {};
 let activeStageBounds = {};
 let isElevationCollapsed = false;
 
+let viewSeq = 0;
+let weatherReqSeq = 0;
+let selectedStartDate = getTodayParisISO();
+let lastProfileLayout = null;
+let currentWeatherState = null;
+
+const weatherCache = new Map();
+const weatherInFlight = new Map();
+const WEATHER_STORAGE_PREFIX = 'meteo_om_v1_';
+const WEATHER_TTL_MS = 20 * 60 * 1000;
+
+const DAY_THEMES = {
+  1: { accent: '#2563eb', pillCls: 'bg-blue-600 text-white', activeCls: 'ring-2 ring-inset ring-blue-500 bg-blue-50/90' },
+  2: { accent: '#ea580c', pillCls: 'bg-orange-600 text-white', activeCls: 'ring-2 ring-inset ring-orange-500 bg-orange-50/90' },
+  3: { accent: '#16a34a', pillCls: 'bg-emerald-600 text-white', activeCls: 'ring-2 ring-inset ring-emerald-600 bg-emerald-50/90' }
+};
+
+function formatShortDDMM(iso) {
+  if (!iso || iso.length < 10) return '';
+  return `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+}
+
+function getLoopWeatherReference(loop, routed) {
+  const keyPts = [
+    loop.start.coords,
+    loop.summit.coords,
+    ...loop.bivouacs.map(b => b.coords)
+  ];
+  const lat = keyPts.reduce((s, p) => s + p[0], 0) / keyPts.length;
+  const lon = keyPts.reduce((s, p) => s + p[1], 0) / keyPts.length;
+
+  const hasProfile = Boolean(routed && Array.isArray(routed.profile) && routed.profile.length > 0);
+  const hasValidProfileElev = Boolean(
+    hasProfile && routed.stats && routed.stats.altMax > routed.stats.altMin
+  );
+  const elev = hasValidProfileElev
+    ? routed.profile.reduce((s, p) => s + p.alt, 0) / routed.profile.length
+    : keyPts.reduce((s, p) => s + p[2], 0) / keyPts.length;
+
+  return {
+    lat: Number(lat.toFixed(4)),
+    lon: Number(lon.toFixed(4)),
+    elevation: Math.round(elev)
+  };
+}
+
+async function fetchOpenMeteoForecastCached(ref, todayISO) {
+  const baseKey = getWeatherCacheKey(ref.lat, ref.lon, ref.elevation);
+  const cacheKey = `${todayISO}_${baseKey}`;
+  const now = Date.now();
+
+  const mem = weatherCache.get(cacheKey);
+  if (mem && now - mem.cachedAt < WEATHER_TTL_MS) {
+    return mem.forecastByDate;
+  }
+
+  try {
+    const raw = sessionStorage.getItem(WEATHER_STORAGE_PREFIX + cacheKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed.cachedAt === 'number' &&
+        now - parsed.cachedAt < WEATHER_TTL_MS &&
+        parsed.payload?.daily?.time
+      ) {
+        const forecastByDate = parseOpenMeteoForecast(parsed.payload);
+        if (forecastByDate.size > 0) {
+          weatherCache.set(cacheKey, { cachedAt: parsed.cachedAt, forecastByDate });
+          return forecastByDate;
+        }
+      }
+      sessionStorage.removeItem(WEATHER_STORAGE_PREFIX + cacheKey);
+    }
+  } catch (_) {}
+
+  if (weatherInFlight.has(cacheKey)) {
+    return weatherInFlight.get(cacheKey);
+  }
+
+  const promise = (async () => {
+    const url = buildOpenMeteoUrl({
+      lat: ref.lat,
+      lon: ref.lon,
+      elevation: ref.elevation,
+      forecastDays: 16
+    });
+    const res = await fetchWithTimeout(url, 10000);
+    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+    const payload = await res.json();
+    const forecastByDate = parseOpenMeteoForecast(payload);
+    if (!forecastByDate || forecastByDate.size === 0) {
+      throw new Error('Réponse Open-Meteo vide');
+    }
+    const ts = Date.now();
+    weatherCache.set(cacheKey, { cachedAt: ts, forecastByDate });
+    try {
+      sessionStorage.setItem(
+        WEATHER_STORAGE_PREFIX + cacheKey,
+        JSON.stringify({ cachedAt: ts, payload })
+      );
+    } catch (_) {}
+    return forecastByDate;
+  })();
+
+  weatherInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    weatherInFlight.delete(cacheKey);
+  }
+}
+
+function updateDateSelectorUI(startDateISO) {
+  const stageDates = mapStageDates(startDateISO);
+  const preview = document.getElementById('date-range-preview');
+  const mobileLabel = document.getElementById('mobile-date-btn-label');
+
+  if (!stageDates || stageDates.length === 0) {
+    if (preview) preview.textContent = 'Date invalide';
+    if (mobileLabel) mobileLabel.textContent = 'Date';
+    document.querySelectorAll('[data-stage-date-day]').forEach(el => {
+      el.textContent = '';
+    });
+    return;
+  }
+
+  const colors = ['#2563eb', '#ea580c', '#16a34a'];
+  if (preview) {
+    preview.innerHTML = stageDates
+      .map((sd, idx) => `
+        <span class="inline-flex items-center gap-1 bg-white border border-slate-200 px-1.5 py-0.5 rounded-md truncate">
+          <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${colors[idx]}"></span>
+          <span>J${sd.day} ${formatShortDDMM(sd.dateISO)}</span>
+        </span>
+      `)
+      .join('');
+  }
+  if (mobileLabel) {
+    mobileLabel.textContent = `${formatShortDDMM(stageDates[0].dateISO)}→${formatShortDDMM(stageDates[2].dateISO)}`;
+  }
+
+  stageDates.forEach(sd => {
+    const badge = document.querySelector(`[data-stage-date-day="${sd.day}"]`);
+    if (badge) {
+      const ddmm = formatShortDDMM(sd.dateISO);
+      badge.textContent = sd.labelFr.includes(ddmm) ? sd.labelFr : `${sd.labelFr} (${ddmm})`;
+    }
+  });
+}
+
+function syncWeatherGridColumns(stageSpans) {
+  const grid = document.getElementById('weather-cards-grid');
+  if (!grid || !Array.isArray(stageSpans) || stageSpans.length !== 3) return;
+  const p1 = Number((stageSpans[0].fraction * 100).toFixed(4));
+  const p2 = Number((stageSpans[1].fraction * 100).toFixed(4));
+  const p3 = Number(Math.max(0, 100 - p1 - p2).toFixed(4));
+  grid.style.setProperty(
+    '--weather-cols',
+    `minmax(0, ${p1}%) minmax(0, ${p2}%) minmax(0, ${p3}%)`
+  );
+}
+
+function setActiveWeatherDay(activeDay) {
+  document.querySelectorAll('#weather-cards-grid .weather-day-card').forEach(card => {
+    const day = Number(card.dataset.day);
+    const theme = DAY_THEMES[day];
+    if (!theme) return;
+    const clsList = theme.activeCls.split(' ');
+    if (day === activeDay) {
+      card.dataset.active = 'true';
+      card.setAttribute('aria-current', 'true');
+      card.classList.remove('bg-slate-50/80');
+      card.classList.add(...clsList);
+    } else {
+      delete card.dataset.active;
+      card.removeAttribute('aria-current');
+      card.classList.remove(...clsList);
+      card.classList.add('bg-slate-50/80');
+    }
+  });
+}
+
+function renderWeatherBand(state) {
+  const band = document.getElementById('weather-band');
+  const statusEl = document.getElementById('weather-status');
+  const grid = document.getElementById('weather-cards-grid');
+  if (!band || !statusEl || !grid || !state) return;
+
+  band.classList.remove('hidden');
+
+  const spans = lastProfileLayout?.stageSpans || computeStageKmSpans(state.routed);
+  syncWeatherGridColumns(spans);
+
+  if (state.loading) {
+    statusEl.className = 'text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2 bg-sky-50 text-sky-800 border-sky-200';
+    statusEl.textContent = `Chargement météo Open-Meteo (alt. réf. ${state.ref.elevation} m)...`;
+  } else if (state.resolved?.status === 'ok') {
+    statusEl.className = 'hidden text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2';
+    statusEl.textContent = '';
+  } else if (state.resolved?.status === 'error') {
+    statusEl.className = 'text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2 bg-rose-50 text-rose-900 border-rose-200';
+    statusEl.innerHTML = '';
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = state.resolved.noticeFr || 'Météo Open-Meteo indisponible.';
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.dataset.action = 'retry-weather';
+    retryBtn.className = 'px-2 py-0.5 rounded bg-white border border-rose-300 text-rose-800 font-semibold hover:bg-rose-100 transition shrink-0';
+    retryBtn.textContent = 'Réessayer';
+    statusEl.append(msgSpan, retryBtn);
+  } else {
+    statusEl.className = 'text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2 bg-amber-50 text-amber-900 border-amber-200';
+    statusEl.textContent = state.resolved?.noticeFr || 'Prévisions hors fenêtre Open-Meteo (16 jours).';
+  }
+
+  const stageDates = state.stageDates && state.stageDates.length === 3
+    ? state.stageDates
+    : [1, 2, 3].map(day => ({ day, dateISO: '', labelFr: `J${day}` }));
+
+  const radiusClasses = {
+    1: 'rounded-lg sm:rounded-none sm:rounded-l-lg border border-slate-200',
+    2: 'rounded-lg sm:rounded-none border border-slate-200 sm:border-l-0',
+    3: 'rounded-lg sm:rounded-none sm:rounded-r-lg border border-slate-200 sm:border-l-0'
+  };
+
+  grid.innerHTML = stageDates
+    .map(sd => {
+      const day = sd.day;
+      const theme = DAY_THEMES[day];
+      const ddmm = formatShortDDMM(sd.dateISO);
+      const shortWeekday = sd.labelFr ? sd.labelFr.split(' ')[0] : '';
+      const dateHeader = ddmm ? `${shortWeekday} ${ddmm}`.trim() : sd.labelFr;
+      const w = state.resolved?.days?.[day] || null;
+
+      let bodyHtml;
+      if (state.loading) {
+        bodyHtml = `
+          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight mt-0.5 text-slate-400">
+            <span class="font-bold whitespace-nowrap">--/--°C</span>
+            <span class="whitespace-nowrap">☁ --%</span>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight text-slate-400">
+            <span class="whitespace-nowrap">💧 -- mm</span>
+            <span class="whitespace-nowrap">❄ -- cm</span>
+          </div>
+        `;
+      } else if (w) {
+        bodyHtml = `
+          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight mt-0.5">
+            <span class="font-bold text-slate-900 whitespace-nowrap">${Math.round(w.tempMinC)}/${Math.round(w.tempMaxC)}°C</span>
+            <span class="text-slate-600 whitespace-nowrap" title="Couverture nuageuse">☁ ${Math.round(w.cloudPct)}%</span>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight text-slate-600">
+            <span class="whitespace-nowrap" title="Pluie">💧 ${w.rainMm.toFixed(1)} mm</span>
+            <span class="whitespace-nowrap" title="Neige">❄ ${w.snowfallCm.toFixed(1)} cm</span>
+          </div>
+        `;
+      } else if (state.resolved?.status === 'error') {
+        bodyHtml = `<div class="text-[10px] font-medium text-rose-700 mt-1 leading-tight">Indisponible</div>`;
+      } else if (state.windowInfo?.minDateISO && sd.dateISO && sd.dateISO < state.windowInfo.minDateISO) {
+        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Date passée</div>`;
+      } else {
+        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Hors fenêtre (16 j)</div>`;
+      }
+
+      return `
+        <div class="weather-day-card bg-slate-50/80 ${radiusClasses[day]} px-1.5 sm:px-2 py-1.5 flex flex-col justify-between gap-0.5 overflow-hidden transition-colors"
+             data-day="${day}" style="border-top: 2px solid ${theme.accent}">
+          <div class="flex items-center justify-between gap-1 min-w-0">
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 leading-none ${theme.pillCls}">J${day}</span>
+            <span class="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">${dateHeader}</span>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  setActiveWeatherDay(null);
+}
+
+async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
+  if (!loop || !routed || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
+  const reqSeq = ++weatherReqSeq;
+  const todayISO = getTodayParisISO();
+  const stageDates = mapStageDates(selectedStartDate);
+  const windowInfo = classifyForecastWindow(selectedStartDate, todayISO, 16);
+  const ref = getLoopWeatherReference(loop, routed);
+
+  if (windowInfo.availableDays.length === 0) {
+    const resolved = resolveStagesWeather(null, stageDates, windowInfo);
+    currentWeatherState = {
+      loopId: loop.id,
+      routed,
+      ref,
+      stageDates,
+      windowInfo,
+      resolved,
+      loading: false
+    };
+    renderWeatherBand(currentWeatherState);
+    return;
+  }
+
+  currentWeatherState = {
+    loopId: loop.id,
+    routed,
+    ref,
+    stageDates,
+    windowInfo,
+    resolved: null,
+    loading: true
+  };
+  renderWeatherBand(currentWeatherState);
+
+  try {
+    const forecastByDate = await fetchOpenMeteoForecastCached(ref, todayISO);
+    if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
+    const resolved = resolveStagesWeather(forecastByDate, stageDates, windowInfo);
+    currentWeatherState = {
+      loopId: loop.id,
+      routed,
+      ref,
+      stageDates,
+      windowInfo,
+      resolved,
+      loading: false
+    };
+    renderWeatherBand(currentWeatherState);
+  } catch (_err) {
+    if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
+    const resolved = resolveStagesWeather(null, stageDates, windowInfo);
+    currentWeatherState = {
+      loopId: loop.id,
+      routed,
+      ref,
+      stageDates,
+      windowInfo,
+      resolved,
+      loading: false
+    };
+    renderWeatherBand(currentWeatherState);
+  }
+}
+
+appHooks.onGlobalRendered = () => {
+  ++weatherReqSeq;
+  currentWeatherState = null;
+  lastProfileLayout = null;
+  setActiveWeatherDay(null);
+  const band = document.getElementById('weather-band');
+  const statusEl = document.getElementById('weather-status');
+  const grid = document.getElementById('weather-cards-grid');
+  const weatherReadout = document.getElementById('weather-readout');
+  if (band) band.classList.add('hidden');
+  if (statusEl) {
+    statusEl.classList.add('hidden');
+    statusEl.textContent = '';
+  }
+  if (grid) grid.innerHTML = '';
+  if (weatherReadout) {
+    weatherReadout.classList.add('hidden');
+    weatherReadout.textContent = '';
+  }
+};
+
+appHooks.onLoopRendered = (loop, routed, seq) => {
+  refreshWeatherForLoop(loop, routed, seq ?? viewSeq);
+};
+
+appHooks.onProfileLayout = (_routed, layout) => {
+  lastProfileLayout = layout;
+  syncWeatherGridColumns(layout?.stageSpans);
+};
+
+appHooks.onProfileHover = ({ day, baseText }) => {
+  const weatherReadout = document.getElementById('weather-readout');
+  if (weatherReadout && currentWeatherState) {
+    const sd = currentWeatherState.stageDates?.[day - 1];
+    const ddmm = sd ? formatShortDDMM(sd.dateISO) : '';
+    const dateLabel = sd
+      ? (sd.labelFr.includes(ddmm) ? sd.labelFr : `${sd.labelFr} (${ddmm})`)
+      : `J${day}`;
+    if (currentWeatherState.loading) {
+      weatherReadout.textContent = `${dateLabel} • Chargement météo...`;
+    } else {
+      const dayInfo = currentWeatherState.resolved?.days?.[day] || null;
+      let statusOpt = currentWeatherState.resolved?.status;
+      if (!dayInfo && statusOpt !== 'error') {
+        statusOpt = currentWeatherState.windowInfo?.minDateISO && sd?.dateISO && sd.dateISO < currentWeatherState.windowInfo.minDateISO
+          ? 'past'
+          : 'beyond-horizon';
+      }
+      weatherReadout.textContent = formatHoverWeatherText(dayInfo, dateLabel, { status: statusOpt });
+    }
+    weatherReadout.classList.remove('hidden');
+  }
+  setActiveWeatherDay(day);
+  return baseText;
+};
+
+appHooks.onProfileHoverClear = () => {
+  const weatherReadout = document.getElementById('weather-readout');
+  if (weatherReadout) {
+    weatherReadout.classList.add('hidden');
+    weatherReadout.textContent = '';
+  }
+  setActiveWeatherDay(null);
+};
+
 const hoverMarker = L.circleMarker(PERTUIS_COORDS, {
   radius: 7,
   color: '#ffffff',
@@ -314,6 +760,7 @@ function setLoader(visible, text = 'Calcul sur sentiers réels...') {
 }
 
 async function selectView(viewId) {
+  const seq = ++viewSeq;
   currentView = viewId;
   currentRoutedData = null;
   activeLayerGroup.clearLayers();
@@ -328,7 +775,7 @@ async function selectView(viewId) {
   } else {
     allBtn.className = 'w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20';
     const loop = getLoopById(viewId);
-    if (loop) await renderSingleLoop(loop);
+    if (loop) await renderSingleLoop(loop, seq);
   }
   closeMobileSidebar();
 }
@@ -423,13 +870,13 @@ function renderGlobalView() {
   }
 }
 
-async function renderSingleLoop(loop) {
+async function renderSingleLoop(loop, seq = viewSeq) {
   const previewPts = loop.stagesDef.flatMap(s => s.waypoints);
   map.flyToBounds(L.latLngBounds(previewPts), { padding: [50, 50], duration: 0.5 });
 
   setLoader(true, `Calcul sur sentiers réels (${loop.shortName})...`);
   const routed = await computeLoopRoute(loop);
-  if (currentView !== loop.id) return;
+  if (seq !== viewSeq || currentView !== loop.id) return;
   setLoader(false);
 
   currentRoutedData = routed;
@@ -570,13 +1017,20 @@ async function renderSingleLoop(loop) {
     <div>
       <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Étapes routées (J1 / J2 / J3)</div>
       <div class="space-y-2">
-        ${routed.stages.map(stage => `
+        ${(() => {
+          const stageDates = mapStageDates(selectedStartDate);
+          return routed.stages.map(stage => {
+            const sd = stageDates[stage.day - 1];
+            const ddmm = sd ? formatShortDDMM(sd.dateISO) : '';
+            const stageDateText = sd ? (sd.labelFr.includes(ddmm) ? sd.labelFr : `${sd.labelFr} (${ddmm})`) : '';
+            return `
           <div data-action="zoom-stage" data-day="${stage.day}" class="cursor-pointer bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-2.5 transition shadow-sm">
             <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-2 text-xs font-bold text-slate-800">
+              <span class="flex items-center gap-2 text-xs font-bold text-slate-800 min-w-0">
                 <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${stage.color}"></span>
-                ${stage.title}
+                <span class="truncate">${stage.title}</span>
               </span>
+              <span data-stage-date-day="${stage.day}" class="text-[10px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded-md shrink-0">${stageDateText}</span>
             </div>
             <div class="mt-1 flex items-center gap-3 text-[11px] font-semibold text-slate-500">
               <span>${stage.stats.distanceKm.toFixed(1)} km</span>
@@ -590,7 +1044,9 @@ async function renderSingleLoop(loop) {
               </div>
             ` : ''}
           </div>
-        `).join('')}
+        `;
+          }).join('');
+        })()}
       </div>
     </div>
 
@@ -627,10 +1083,12 @@ async function renderSingleLoop(loop) {
 
   document.getElementById('elevation-empty').classList.add('hidden');
   document.getElementById('elevation-container').classList.remove('hidden');
-  setTimeout(() => renderElevationProfile(routed), 40);
+  setTimeout(() => {
+    if (seq === viewSeq && currentView === loop.id) renderElevationProfile(routed);
+  }, 40);
 
   if (typeof appHooks.onLoopRendered === 'function') {
-    appHooks.onLoopRendered(loop, routed);
+    appHooks.onLoopRendered(loop, routed, seq);
   }
 }
 
@@ -774,7 +1232,11 @@ function toggleElevationPanel() {
   } else {
     body.classList.remove('hidden');
     icon.classList.remove('rotate-180');
-    if (currentRoutedData) setTimeout(() => renderElevationProfile(currentRoutedData), 50);
+    if (currentRoutedData) {
+      setTimeout(() => {
+        if (currentRoutedData && !isElevationCollapsed) renderElevationProfile(currentRoutedData);
+      }, 50);
+    }
   }
   setTimeout(() => map.invalidateSize(), 220);
 }
@@ -881,6 +1343,38 @@ document.getElementById('download-gpx-btn').addEventListener('click', downloadCu
 document.getElementById('open-ign-modal-btn').addEventListener('click', openIgnKeyModal);
 document.getElementById('recenter-map-btn').addEventListener('click', recenterMap);
 document.getElementById('toggle-elev-btn').addEventListener('click', toggleElevationPanel);
+
+const startDateInput = document.getElementById('start-date-input');
+startDateInput.value = selectedStartDate;
+updateDateSelectorUI(selectedStartDate);
+
+function handleStartDateChange() {
+  const nextVal = startDateInput.value;
+  if (nextVal === selectedStartDate) return;
+  selectedStartDate = nextVal;
+  updateDateSelectorUI(selectedStartDate);
+  if (currentView !== 'all' && currentRoutedData) {
+    const loop = getLoopById(currentView);
+    if (loop) refreshWeatherForLoop(loop, currentRoutedData, viewSeq);
+  }
+}
+
+startDateInput.addEventListener('input', handleStartDateChange);
+startDateInput.addEventListener('change', handleStartDateChange);
+
+document.getElementById('mobile-date-btn').addEventListener('click', () => {
+  openMobileSidebar();
+  setTimeout(() => startDateInput.focus(), 180);
+});
+
+document.getElementById('weather-status').addEventListener('click', e => {
+  const retryBtn = e.target.closest('[data-action="retry-weather"]');
+  if (!retryBtn) return;
+  if (currentView !== 'all' && currentRoutedData) {
+    const loop = getLoopById(currentView);
+    if (loop) refreshWeatherForLoop(loop, currentRoutedData, viewSeq);
+  }
+});
 
 document.getElementById('sidebar-content').addEventListener('click', e => {
   const copyBtn = e.target.closest('[data-action="copy-gps"]');

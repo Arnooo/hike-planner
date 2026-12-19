@@ -29,6 +29,10 @@ test('haversineKm satisfies identity, symmetry, and geographic distances', () =>
 
   const oneDegLat = haversineKm(44, 5, 45, 5);
   assert.ok(Math.abs(oneDegLat - 111.19) < 0.5);
+
+  // Antipodal points must remain finite (clamped a in [0, 1])
+  const antipode = haversineKm(44.1, 5.8, -44.1, -174.2);
+  assert.ok(Number.isFinite(antipode) && antipode > 20000 && antipode < 20030);
 });
 
 test('computeStatsFromPoints handles empty, single, flat, and 2.5m hysteresis boundary', () => {
