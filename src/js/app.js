@@ -1859,6 +1859,18 @@ function renderElevationProfile(routed) {
   container.ontouchend = clearHover;
 }
 
+function togglePanelExpanded() {
+  const expanded = document.body.classList.toggle('panel-expanded');
+  const btn = document.getElementById('expand-panel-btn');
+  btn.setAttribute('aria-pressed', expanded ? 'true' : 'false');
+  document.getElementById('expand-panel-label').textContent = expanded ? '⤡ Réduire' : '⤢ Agrandir';
+  if (expanded && isElevationCollapsed) toggleElevationPanel();
+  setTimeout(() => {
+    map.invalidateSize();
+    if (currentRoutedData && !isElevationCollapsed) renderElevationProfile(currentRoutedData);
+  }, 60);
+}
+
 function toggleElevationPanel() {
   isElevationCollapsed = !isElevationCollapsed;
   const body = document.getElementById('elevation-body');
@@ -1982,6 +1994,9 @@ document.getElementById('download-gpx-btn').addEventListener('click', downloadCu
 document.getElementById('open-ign-modal-btn').addEventListener('click', openIgnKeyModal);
 document.getElementById('recenter-map-btn').addEventListener('click', recenterMap);
 document.getElementById('toggle-elev-btn').addEventListener('click', toggleElevationPanel);
+document.getElementById('expand-panel-btn').addEventListener('click', togglePanelExpanded);
+// La hauteur visible change (barres du navigateur mobile, rotation) : la carte doit se recalculer.
+(window.visualViewport || window).addEventListener('resize', () => setTimeout(() => map.invalidateSize(), 50));
 
 const startDateInput = document.getElementById('start-date-input');
 startDateInput.value = selectedStartDate;

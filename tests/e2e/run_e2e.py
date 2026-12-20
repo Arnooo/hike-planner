@@ -2332,44 +2332,77 @@ def _touch_swipe_up(cdp: ChromiumCDP, x: float, y0: float, dist: float) -> None:
 
 
 def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> None:
-    """Small phone (375x560): the weather panel and the side drawer scroll down to their last element."""
+    """Phones: app height = visible height, hourly weather visible without scrolling, expand button,
+    and on a small screen the weather panel and the side drawer scroll to their last element."""
     today_iso = today_paris_iso()
+    # Typical phone (visible area 390x664): the whole hourly chart is on screen, no scrolling needed
+    with ChromiumCDP(viewport_width=390, viewport_height=664, mobile=True) as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        geo = cdp.eval_js(
+            """(() => { const t = document.getElementById('weather-timeline-container').getBoundingClientRect();
+              return { vh: Math.round(visualViewport.height), body: Math.round(document.body.getBoundingClientRect().height),
+                       appH: getComputedStyle(document.documentElement).getPropertyValue('--app-h').trim(),
+                       chartTop: t.top, chartBottom: t.bottom, chartH: t.height }; })()"""
+        )
+        assert geo["body"] == geo["vh"] and geo["appH"] == f"{geo['vh']}px", f"App must use the visible height: {geo}"
+        assert geo["chartBottom"] <= geo["vh"] + 1 and geo["chartTop"] > 0, f"Hourly weather not fully visible: {geo}"
+        assert cdp.eval_js("getComputedStyle(document.getElementById('expand-panel-btn')).display") != "none"
+        cdp.eval_js("document.getElementById('expand-panel-btn').click()")
+        cdp.pump_events(0.4)
+        big = cdp.eval_js(
+            "(() => { const t = document.getElementById('weather-timeline-container').getBoundingClientRect();"
+            " return { h: t.height, bottom: t.bottom, label: document.getElementById('expand-panel-label').textContent,"
+            " temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length }; })()"
+        )
+        assert big["h"] >= geo["chartH"] * 2 and big["bottom"] <= geo["vh"] + 1, f"Expanded chart: {big} vs {geo}"
+        assert "Réduire" in big["label"] and big["temps"] == 3, big
+        assert_no_js_errors(cdp)
+
+    # Small phone (375x560) with real touch events
     with ChromiumCDP(viewport_width=375, viewport_height=560, mobile=True) as cdp:
         cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
         setup_standard_mocks(cdp, today_iso)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
-        geo = cdp.eval_js(
-            """(() => { const p = document.getElementById('elevation-panel').getBoundingClientRect();
-              const m = document.getElementById('map').getBoundingClientRect();
-              return { panelBottom: p.bottom, panelH: p.height, mapH: m.height, vh: innerHeight,
-                       scrollW: document.documentElement.scrollWidth }; })()"""
-        )
-        assert geo["panelBottom"] <= geo["vh"] + 1 and geo["panelH"] <= geo["vh"] * 0.6, f"Panel overflows the screen: {geo}"
-        assert geo["mapH"] >= geo["vh"] * 0.4 and geo["scrollW"] <= 375, f"Map too small or horizontal overflow: {geo}"
-        # weather panel: swipe up until the last line (map time label) is on screen
+        vh = cdp.eval_js("innerHeight")
+        assert cdp.eval_js("document.documentElement.scrollWidth") <= 375, "horizontal overflow"
         for _ in range(3):
-            _touch_swipe_up(cdp, 330, geo["vh"] - 40, 220)
+            _touch_swipe_up(cdp, 330, vh - 40, 220)
         body = cdp.eval_js(
             """(() => { const b = document.getElementById('elevation-body');
               const last = document.getElementById('weather-map-time').getBoundingClientRect();
               return { top: b.scrollTop, max: b.scrollHeight - b.clientHeight, lastBottom: last.bottom }; })()"""
         )
-        assert body["max"] > 0 and body["top"] >= body["max"] - 2, f"Weather panel did not scroll to the end: {body}"
-        assert body["lastBottom"] <= geo["vh"] + 1, f"Last weather line still below the screen: {body}"
-        # side drawer: the whole drawer scrolls down to the GPX download button
+        assert body["top"] >= body["max"] - 2, f"Weather panel did not scroll to the end: {body}"
+        assert body["lastBottom"] <= vh + 1, f"Last weather line still below the screen: {body}"
         cdp.eval_js("document.getElementById('mobile-menu-btn').click()")
         cdp.pump_events(0.5)
         for _ in range(8):
-            _touch_swipe_up(cdp, 150, geo["vh"] - 60, 380)
+            _touch_swipe_up(cdp, 150, vh - 60, 380)
         drawer = cdp.eval_js(
             """(() => { const d = document.getElementById('sidebar');
               const g = document.getElementById('download-gpx-btn').getBoundingClientRect();
               return { top: d.scrollTop, max: d.scrollHeight - d.clientHeight, gpxBottom: g.bottom }; })()"""
         )
         assert drawer["top"] >= drawer["max"] - 2, f"Drawer did not scroll to the end: {drawer}"
-        assert drawer["gpxBottom"] <= geo["vh"] + 1, f"GPX button not reachable on mobile: {drawer}"
+        assert drawer["gpxBottom"] <= vh + 1, f"GPX button not reachable on mobile: {drawer}"
+        assert_no_js_errors(cdp)
+
+    # Landscape phone (844x390): the map keeps some room, the panel scrolls
+    with ChromiumCDP(viewport_width=844, viewport_height=390, mobile=True) as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        land = cdp.eval_js(
+            "(() => { const m = document.getElementById('map').getBoundingClientRect();"
+            " const b = document.getElementById('elevation-body'); return { mapH: m.height, scrollable: b.scrollHeight > b.clientHeight,"
+            " overflowY: getComputedStyle(b).overflowY }; })()"
+        )
+        assert land["mapH"] >= 100 and land["overflowY"] == "auto", f"Landscape layout: {land}"
         assert_no_js_errors(cdp)
 
 

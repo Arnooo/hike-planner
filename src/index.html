@@ -5,6 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Hike Planner — randonnées itinérantes, bivouac & météo</title>
 
+  <!-- Hauteur réellement visible (barres du navigateur mobile exclues) -> --app-h -->
+  <script>
+    (function () {
+      function setAppHeight() {
+        var h = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+        document.documentElement.style.setProperty('--app-h', Math.round(h) + 'px');
+      }
+      setAppHeight();
+      window.addEventListener('resize', setAppHeight);
+      window.addEventListener('orientationchange', setAppHeight);
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', setAppHeight);
+    })();
+  </script>
+
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
 
@@ -64,17 +78,26 @@
     .wx-grid-wind { color: #334155; }
     .wx-grid-precip { color: #1d4ed8; }
     #weather-timeline-container svg text { font-family: Inter, sans-serif; }
-    /* Mobile : hauteur réellement visible (barres du navigateur exclues) et panneau
-       profil + météo défilable, la carte garde le reste de l'écran. */
-    body { height: 100vh; height: 100dvh; }
+    /* Hauteur de l'app = hauteur réellement visible (--app-h, mesurée en JS) : sur mobile,
+       100vh inclut la zone masquée par les barres du navigateur et cachait le bas. */
+    #expand-panel-btn { display: none; }
+    html, body { height: 100%; }
+    body { height: 100vh; height: var(--app-h, 100vh) !important; }
     @media (max-width: 767px) {
-      /* Tiroir latéral : tout le panneau défile d'un bloc (en-tête compris), sinon la liste
-         n'a plus que ~100 px de haut sur un petit écran. */
-      #sidebar { height: 100vh; height: 100dvh; overflow-y: auto; overscroll-behavior: contain; }
+      /* Tiroir latéral : tout le panneau défile d'un bloc (en-tête compris). */
+      #sidebar { height: var(--app-h, 100vh); overflow-y: auto; overscroll-behavior: contain; }
       #sidebar > * { flex-shrink: 0; }
       #sidebar-content { flex: none; overflow: visible; }
       #sidebar > :last-child { padding-bottom: calc(0.875rem + env(safe-area-inset-bottom)); }
-      #elevation-panel { max-height: 58vh; max-height: 58dvh; }
+      /* La météo passe avant la carte : panneau jusqu'à 64 % de l'écran (88 % agrandi). */
+      #elevation-container { height: 88px; }
+      #weather-timeline-container { height: 92px; }
+    }
+    @media (max-width: 767px), (max-height: 560px) {
+      #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.64); }
+      body.panel-expanded #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.88); }
+      body.panel-expanded #weather-timeline-container { height: calc(var(--app-h, 100vh) * 0.36); }
+      body.panel-expanded #elevation-container { height: calc(var(--app-h, 100vh) * 0.2); }
       #elevation-body {
         min-height: 0;
         overflow-y: auto;
@@ -82,10 +105,11 @@
         -webkit-overflow-scrolling: touch;
         padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
       }
+      #expand-panel-btn { display: inline-flex; }
     }
   </style>
 </head>
-<body class="bg-slate-100 text-slate-800 h-screen h-[100dvh] w-screen overflow-hidden flex flex-col md:flex-row">
+<body class="bg-slate-100 text-slate-800 w-screen overflow-hidden flex flex-col md:flex-row">
 
   <!-- Toast de notification -->
   <div id="toast" class="fixed top-4 right-4 z-[2500] pointer-events-none opacity-0 -translate-y-2 transition-all duration-300 bg-slate-900 text-white text-sm font-medium px-4 py-2.5 rounded-xl shadow-lg flex items-center gap-2">
@@ -287,7 +311,11 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
             </svg>
           </button>
-          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide truncate">Profil altimétrique</span>
+          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide truncate">Profil & météo</span>
+          <button id="expand-panel-btn" type="button" aria-pressed="false" title="Agrandir le panneau météo"
+            class="items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-md shrink-0">
+            <span id="expand-panel-label">⤢ Agrandir</span>
+          </button>
           <button id="mobile-date-btn" type="button" title="Modifier la date de départ"
             class="md:hidden inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
             <span id="mobile-date-btn-label">J1–J3</span>
