@@ -113,6 +113,23 @@ def select_loop_via_ui(cdp: ChromiumCDP, loop_id: str) -> None:
     )
 
 
+def build_brouter_echo(url: str) -> dict:
+    """BRouter mock whose track follows the requested waypoints (each loop keeps its own geometry)."""
+    import math as _m
+
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    wps = [tuple(map(float, ll.split(","))) for ll in q.get("lonlats", [""])[0].split("|") if ll]
+    if len(wps) < 2:
+        return build_brouter_geojson(SAMPLE_BROUTER_PTS)
+    pts = []
+    for (lo1, la1), (lo2, la2) in zip(wps, wps[1:]):
+        for i in range(12):
+            t = i / 12
+            pts.append([la1 + (la2 - la1) * t, lo1 + (lo2 - lo1) * t, 500 + 350 * _m.sin(t * _m.pi)])
+    pts.append([wps[-1][1], wps[-1][0], 500])
+    return build_brouter_geojson(pts)
+
+
 def setup_standard_mocks(
     cdp: ChromiumCDP,
     today_iso: str,
@@ -132,7 +149,7 @@ def setup_standard_mocks(
         elif "brouter.de" in url:
             if brouter_urls is not None:
                 brouter_urls.append(url)
-            client.fulfill_json(req_id, build_brouter_geojson(SAMPLE_BROUTER_PTS))
+            client.fulfill_json(req_id, build_brouter_echo(url))
         else:
             client.continue_request(req_id)
 
@@ -682,10 +699,18 @@ def t1_1e_02_open_meteo_query_contract(srv: DualMountStaticServer) -> None:
         digne_urls = [u for u in om_urls if "api.open-meteo.com/v1/forecast" in u]
         assert digne_urls, f"No Open-Meteo /v1/forecast call observed: {om_urls}"
         last_url = digne_urls[-1]
-        for required_param in ("forecast_days=16", "elevation=", "timezone=auto", "daily=", "hourly="):
+        for required_param in ("forecast_days=16", "elevation=", "timezone=auto", "hourly="):
             assert required_param in last_url, f"Missing {required_param} in Open-Meteo URL: {last_url}"
-        assert "rain_sum" in last_url and "showers_sum" in last_url and "snowfall_sum" in last_url
-        assert "cloud_cover_mean" in last_url
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(last_url).query)
+        hourly = q["hourly"][0].split(",")
+        for var in ("temperature_2m", "precipitation", "snowfall", "cloud_cover_low", "cloud_cover_mid",
+                    "cloud_cover_high", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m"):
+            assert var in hourly, f"Meteogram variable {var} missing: {hourly}"
+        assert len(hourly) <= 10 and "daily" not in q, f"Fair-use weight: {q}"
+        lats = [float(x) for x in q["latitude"][0].split(",")]
+        assert len(lats) == len(q["elevation"][0].split(",")) and all(44.0 <= la <= 44.15 for la in lats), (
+            f"Track samples of the digne loop expected: {lats}"
+        )
 
 
 def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> None:
@@ -702,16 +727,23 @@ def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> N
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", today_iso)
         cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok'")
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
         layout = cdp.eval_js(
             """
             (() => {
               const body = document.getElementById('elevation-body');
               const elev = document.getElementById('elevation-container');
               const band = document.getElementById('weather-band');
-              const count = (cls, d) => document.querySelectorAll(`#weather-timeline-svg .${cls}[data-day="${d}"]`).length;
-              const bars = [1, 2, 3].map(d => ({ day: d, rain: count('wx-rain', d), snow: count('wx-snow', d) }));
-              const seps = [2, 3].map(d => document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`).getBoundingClientRect().left);
+              // precipitation bars per calendar date (absolute hour 0-23 = J1 date, 24-47 = J2, 48-71 = J3)
+              // the bar of hour h carries the amount stamped h+1 (Open-Meteo end-of-hour convention)
+              const byDate = cls => [0, 1, 2].map(k => [...document.querySelectorAll(`#weather-timeline-svg .${cls}`)]
+                .filter(e => Math.floor((+e.dataset.abs + 1) / 24) === k).length);
+              const rain = byDate('mg-rain');
+              const snow = byDate('mg-snow');
+              const bars = [0, 1, 2].map(k => ({ day: k + 1, rain: rain[k], snow: snow[k] }));
+              const walkLeft = [1, 2, 3].map(d => Math.min(...[...document.querySelectorAll(`#weather-timeline-svg .mg-walk[data-day="${d}"]`)].map(e => e.getBoundingClientRect().left)));
+              const svgBox = document.getElementById('weather-timeline-svg').getBoundingClientRect();
+              const seps = [svgBox.width, elev.getBoundingClientRect().width, ...walkLeft];
               const svgStrokes = Array.from(document.querySelectorAll('#elevation-svg path'))
                 .filter(p => p.getAttribute('fill') === 'none')
                 .map(p => p.getBoundingClientRect().left);
@@ -731,8 +763,9 @@ def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> N
         assert b2["rain"] >= 3 and b2["snow"] == 0, f"J2 has rain (6.0 mm/day), no snow: {layout['bars']}"
         assert b3["snow"] >= 3, f"J3 has snow (3.4 cm/day): {layout['bars']}"
         assert len(layout["svgStrokes"]) == 3
-        for day, (sep_x, stroke_x) in enumerate(zip(layout["seps"], layout["svgStrokes"][1:], strict=True), start=2):
-            assert abs(sep_x - stroke_x) <= 8.0, f"J{day} separator {sep_x} vs profile segment {stroke_x}"
+        svg_w, elev_w, w1, w2, w3 = layout["seps"]
+        assert abs(svg_w - elev_w) <= 8.0, f"Meteogram should span the panel like the profile: {svg_w} vs {elev_w}"
+        assert w1 < w2 < w3, f"Walking windows J1 < J2 < J3 on the time axis: {(w1, w2, w3)}"
 
 
 def t1_1e_04_hover_weather_readout_sync(srv: DualMountStaticServer) -> None:
@@ -749,8 +782,8 @@ def t1_1e_04_hover_weather_readout_sync(srv: DualMountStaticServer) -> None:
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", today_iso)
         cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok'")
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
-        assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") == "0"
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
+        assert cdp.eval_js("document.getElementById('mg-hover-line').getAttribute('opacity')") == "0"
         for frac, day_tag, expected_snippet in [
             (0.12, "J1", "sec"),
             (0.50, "J2", "pluie 0,2 mm/h"),
@@ -761,11 +794,11 @@ def t1_1e_04_hover_weather_readout_sync(srv: DualMountStaticServer) -> None:
             assert day_tag in ro and "km" in ro and "%" in ro, f"Bad readout at {frac}: {ro}"
             assert re.search(r"\d\d:\d\d · [\d\s ]+ m · -?\d+,\d °C", ro) and "vent" in ro, f"Exact weather missing at {frac}: {ro}"
             assert expected_snippet in ro, f"Expected {expected_snippet!r} in readout at {frac}: {ro}"
-            assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") != "0", (
+            assert cdp.eval_js("document.getElementById('mg-hover-line').getAttribute('opacity')") != "0", (
                 "Hour-by-hour chart cursor must follow the profile hover"
             )
         leave_elevation(cdp)
-        assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") == "0"
+        assert cdp.eval_js("document.getElementById('mg-hover-line').getAttribute('opacity')") == "0"
 
 
 def t1_1e_05_live_open_meteo_smoke(srv: DualMountStaticServer) -> None:
@@ -782,10 +815,10 @@ def t1_1e_05_live_open_meteo_smoke(srv: DualMountStaticServer) -> None:
         om_responses = [r for r in cdp.responses if "api.open-meteo.com/v1/forecast" in r["url"]]
         assert om_responses, "No live Open-Meteo response recorded"
         assert om_responses[-1]["status"] == 200, f"Open-Meteo returned {om_responses[-1]}"
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length >= 1")
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
         chart = cdp.eval_js(
-            "({ temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length,"
-            " winds: document.querySelectorAll('#weather-timeline-svg .wx-wind').length })"
+            "({ temps: document.querySelectorAll('#weather-timeline-svg .mg-temp').length,"
+            " winds: document.querySelectorAll('#weather-timeline-svg .mg-barb').length })"
         )
         assert chart["temps"] >= 1 and chart["winds"] >= 5, f"Live hourly chart incomplete: {chart}"
         status_txt = cdp.eval_js("document.getElementById('weather-status')?.textContent || ''")
@@ -1079,12 +1112,13 @@ def t2_2c_05_window_resize_proportional_rescale(srv: DualMountStaticServer) -> N
         alignment = cdp.eval_js(
             """
             (() => {
-              // hour-by-hour chart day separators must sit on the profile's day boundaries
-              const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return [2, 3].map(d => {
-                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
-                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
-              });
+              // meteogram re-rendered to the panel width, walking windows J1 < J2 < J3 on the time axis
+              const svgBox = document.getElementById('weather-timeline-svg').getBoundingClientRect();
+              const elevBox = document.getElementById('elevation-container').getBoundingClientRect();
+              const walks = [1, 2, 3].map(d => [...document.querySelectorAll(`#weather-timeline-svg .mg-walk[data-day="${d}"]`)].map(e => e.getBoundingClientRect()));
+              const right = Math.max(...walks.flat().map(b => b.right));
+              const ordered = walks.every(w => w.length) && walks[0][0].left < walks[1][0].left && walks[1][0].left < walks[2][0].left;
+              return [Math.abs(svgBox.width - elevBox.width), ordered ? 0 : 999, right <= svgBox.right + 1 ? 0 : 999];
             })()
             """
         )
@@ -1122,7 +1156,10 @@ def t2_2d_02_lower_boundary_today(srv: DualMountStaticServer) -> None:
         set_date_input(cdp, "#start-date-input", today_iso)
         cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:ok'")
-        assert cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length") == 3, "hourly temperatures for J1-J3"
+        assert cdp.eval_js(
+            "document.querySelectorAll('#weather-timeline-svg .mg-note').length === 0"
+            " && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1"
+        ), "hourly weather for J1-J3 (no out-of-window note)"
 
 
 def t2_2d_03_upper_valid_boundary_plus_13(srv: DualMountStaticServer) -> None:
@@ -1134,7 +1171,10 @@ def t2_2d_03_upper_valid_boundary_plus_13(srv: DualMountStaticServer) -> None:
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 13))
         cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:ok'")
-        assert cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length") == 3, "hourly temperatures for J1-J3"
+        assert cdp.eval_js(
+            "document.querySelectorAll('#weather-timeline-svg .mg-note').length === 0"
+            " && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1"
+        ), "hourly weather for J1-J3 (no out-of-window note)"
         bad_400 = [r for r in cdp.responses if "open-meteo.com" in r["url"] and r["status"] >= 400]
         assert not bad_400, f"Unexpected Open-Meteo 4xx/5xx: {bad_400}"
 
@@ -1148,9 +1188,10 @@ def t2_2d_04_partial_horizon_plus_14(srv: DualMountStaticServer) -> None:
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 14))
         cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:out'")
-        temps_days = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .wx-temp')].map(p => p.dataset.day)")
-        assert temps_days == ["1", "2"], f"J1/J2 should show hourly weather: {temps_days}"
-        note = cdp.eval_js("document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"3\"]')?.textContent || ''")
+        notes_days = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .mg-note')].map(n => n.dataset.day)")
+        assert notes_days == ["3"], f"Only J3 should lack hourly weather: {notes_days}"
+        assert cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .mg-temp').length") >= 1
+        note = cdp.eval_js("document.querySelector('#weather-timeline-svg .mg-note[data-day=\"3\"]')?.textContent || ''")
         assert "Hors fenêtre" in note, f"J3 (today+16) needs an out-of-range note in the chart: {note!r}"
 
 
@@ -1271,7 +1312,7 @@ def t2_2e_04_stale_async_open_meteo_race_guard(srv: DualMountStaticServer) -> No
             url = params["request"]["url"]
             req_id = params["requestId"]
             if "brouter.de" in url:
-                client.fulfill_json(req_id, build_brouter_geojson(SAMPLE_BROUTER_PTS))
+                client.fulfill_json(req_id, build_brouter_echo(url))
             elif "api.open-meteo.com" in url:
                 if "6.2" in url:  # digne lon ~6.25
                     client.fulfill_json_delayed(req_id, digne_payload, delay_s=0.9)
@@ -1297,9 +1338,9 @@ def t2_2e_04_stale_async_open_meteo_race_guard(srv: DualMountStaticServer) -> No
         cdp.eval_js("selectView('lure')")
         wait_lure_ready(cdp)
         cdp.pump_events(1.1)
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp[data-day=\"1\"]').length === 1")
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
         j1 = cdp.eval_js(
-            "({ precip: document.querySelectorAll('#weather-timeline-svg .wx-rain[data-day=\"1\"], #weather-timeline-svg .wx-snow[data-day=\"1\"]').length,"
+            "({ precip: [...document.querySelectorAll('#weather-timeline-svg .mg-rain, #weather-timeline-svg .mg-snow')].filter(e => +e.dataset.abs < 24).length,"
             " title: document.getElementById('sidebar-content').textContent.includes('Montagne de Lure') })"
         )
         hover_elevation_fraction(cdp, 0.12)
@@ -1419,12 +1460,13 @@ def t3_04_collapse_x_weather_alignment_x_resize(srv: DualMountStaticServer) -> N
         alignment = cdp.eval_js(
             """
             (() => {
-              // hour-by-hour chart day separators must sit on the profile's day boundaries
-              const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return [2, 3].map(d => {
-                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
-                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
-              });
+              // meteogram re-rendered to the panel width, walking windows J1 < J2 < J3 on the time axis
+              const svgBox = document.getElementById('weather-timeline-svg').getBoundingClientRect();
+              const elevBox = document.getElementById('elevation-container').getBoundingClientRect();
+              const walks = [1, 2, 3].map(d => [...document.querySelectorAll(`#weather-timeline-svg .mg-walk[data-day="${d}"]`)].map(e => e.getBoundingClientRect()));
+              const right = Math.max(...walks.flat().map(b => b.right));
+              const ordered = walks.every(w => w.length) && walks[0][0].left < walks[1][0].left && walks[1][0].left < walks[2][0].left;
+              return [Math.abs(svgBox.width - elevBox.width), ordered ? 0 : 999, right <= svgBox.right + 1 ? 0 : 999];
             })()
             """
         )
@@ -1569,7 +1611,7 @@ def t4_03_desktop_horizon_planning_boundaries(srv: DualMountStaticServer) -> Non
             "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         assert cdp.eval_js("document.getElementById('weather-band').dataset.weatherDays") == "1:ok 2:ok 3:out"
-        assert cdp.eval_js("Boolean(document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"3\"]'))")
+        assert cdp.eval_js("Boolean(document.querySelector('#weather-timeline-svg .mg-note[data-day=\"3\"]'))")
 
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 20))
         cdp.pump_events(0.15)
@@ -1747,7 +1789,7 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         preview = cdp.eval_js("document.getElementById('date-range-preview').textContent")
         assert "Date invalide" in preview, f"Expected Date invalide in preview: {preview}"
 
-        notes = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .wx-day-note')].map(n => n.textContent)")
+        notes = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .mg-note')].map(n => n.textContent)")
         assert notes == ["J1 · Date invalide", "J2 · Date invalide", "J3 · Date invalide"], f"Bad invalid-date notes: {notes}"
 
         hover_elevation_fraction(cdp, 0.5)
@@ -1759,7 +1801,7 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
         cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherLoading === 'false'")
         assert cdp.eval_js("document.getElementById('start-date-input').value") == ""
-        cdp.wait_for_js("(document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"1\"]')?.textContent || '').includes('Date invalide')")
+        cdp.wait_for_js("(document.querySelector('#weather-timeline-svg .mg-note[data-day=\"1\"]')?.textContent || '').includes('Date invalide')")
 
         # Restore valid date and verify full recovery
         set_date_input(cdp, "#start-date-input", today_iso)
@@ -1771,7 +1813,7 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         hover_elevation_fraction(cdp, 0.5)
         ro = get_combined_readout(cdp)
         assert "°C" in ro and "vent" in ro and "Date invalide" not in ro, f"Weather hover did not recover: {ro}"
-        assert not cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-day-note').length")
+        assert not cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .mg-note').length")
         assert_no_js_errors(cdp)
 
 
@@ -1929,12 +1971,13 @@ def t5_04_collapsed_panel_asymmetric_loop_weather_cols(srv: DualMountStaticServe
         alignment = cdp.eval_js(
             """
             (() => {
-              // hour-by-hour chart day separators must sit on the profile's day boundaries
-              const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return [2, 3].map(d => {
-                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
-                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
-              });
+              // meteogram re-rendered to the panel width, walking windows J1 < J2 < J3 on the time axis
+              const svgBox = document.getElementById('weather-timeline-svg').getBoundingClientRect();
+              const elevBox = document.getElementById('elevation-container').getBoundingClientRect();
+              const walks = [1, 2, 3].map(d => [...document.querySelectorAll(`#weather-timeline-svg .mg-walk[data-day="${d}"]`)].map(e => e.getBoundingClientRect()));
+              const right = Math.max(...walks.flat().map(b => b.right));
+              const ordered = walks.every(w => w.length) && walks[0][0].left < walks[1][0].left && walks[1][0].left < walks[2][0].left;
+              return [Math.abs(svgBox.width - elevBox.width), ordered ? 0 : 999, right <= svgBox.right + 1 ? 0 : 999];
             })()
             """
         )
@@ -1959,7 +2002,7 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
                 else:
                     client.fulfill_json(req_id, payload)
             elif "brouter.de" in url:
-                client.fulfill_json(req_id, build_brouter_geojson(SAMPLE_BROUTER_PTS))
+                client.fulfill_json(req_id, build_brouter_echo(url))
             else:
                 client.continue_request(req_id)
 
@@ -1987,8 +2030,8 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
             """
             (() => ({
               attr: document.getElementById('weather-band')?.dataset.weatherLoading,
-              temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length,
-              note1: document.querySelector('#weather-timeline-svg .wx-day-note[data-day="1"]')?.textContent || '',
+              temps: document.querySelectorAll('#weather-timeline-svg .mg-temp').length,
+              note1: document.querySelector('#weather-timeline-svg .mg-note[data-day="1"]')?.textContent || '',
               ro: document.getElementById('weather-readout')?.textContent || ''
             }))()
             """
@@ -2210,17 +2253,17 @@ def t6_03_hourly_track_weather_timeline_and_exact_hover(srv: DualMountStaticServ
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3", timeout=15)
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1", timeout=15)
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(om_urls[-1]).query)
         lats = q["latitude"][0].split(",")
-        assert 6 <= len(lats) <= 17, f"one request: reference + track samples, got {len(lats)} positions"
+        assert 6 <= len(lats) <= 16, f"one request with the track samples, got {len(lats)} positions"
         assert len(q["elevation"][0].split(",")) == len(lats)
         assert "wind_direction_10m" in q["hourly"][0] and q["forecast_days"] == ["16"]
         chart = cdp.eval_js(
             """(() => ({
-              winds: document.querySelectorAll('#weather-timeline-svg .wx-wind').length,
-              nights: document.querySelectorAll('#weather-timeline-svg .wx-night').length,
-              bars: document.querySelectorAll('#weather-timeline-svg .wx-rain, #weather-timeline-svg .wx-snow').length,
+              winds: document.querySelectorAll('#weather-timeline-svg .mg-barb').length,
+              nights: document.querySelectorAll('#weather-timeline-svg .mg-bivouac').length,
+              bars: document.querySelectorAll('#weather-timeline-svg .mg-rain, #weather-timeline-svg .mg-snow').length,
               durations: [...document.querySelectorAll('[data-stage-duration-day]')].map(e => e.textContent)
             }))()"""
         )
@@ -2299,26 +2342,31 @@ def t6_04_weather_map_layers(srv: DualMountStaticServer) -> None:
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3", timeout=15)
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1", timeout=15)
         overlays = cdp.eval_js("[...document.querySelectorAll('.leaflet-control-layers-overlays label')].map(l => l.textContent.trim())")
-        assert any("Météo prévue" in o for o in overlays) and any("Radar pluie" in o for o in overlays), overlays
+        assert any("Prévision des précipitations" in o for o in overlays) and any("Radar des précipitations" in o for o in overlays), overlays
         # clicking an hour of the timeline enables the forecast grid at that hour
         rect = cdp.eval_js("(() => { const b = document.getElementById('weather-timeline-container').getBoundingClientRect(); return [b.left, b.top, b.width, b.height]; })()")
         x = rect[0] + 42 + (rect[2] - 56) * 0.55
         y = rect[1] + rect[3] / 2
         for t in ("mousePressed", "mouseReleased"):
             cdp.call("Input.dispatchMouseEvent", {"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})
-        cdp.wait_for_js("document.querySelectorAll('.wx-grid-cell').length === 35", timeout=15)
+        cdp.wait_for_js("document.querySelector('.wx-precip-overlay') !== null", timeout=15)
         label = cdp.eval_js("document.getElementById('weather-map-time').textContent")
-        assert "Carte météo :" in label and re.search(r"\d\dh$", label), label
+        assert label.startswith("Prévision précip. :") and re.search(r"\d\dh$", label), label
+        # ◀ ▶ step through the hike hours
+        cdp.eval_js("document.getElementById('map-time-next').click()")
+        cdp.wait_for_js(f"document.getElementById('weather-map-time').textContent !== {json.dumps(label)}")
         # 55 % of the Lure track falls on day 2 (J1 covers the first ~10 km of 40)
         assert grid_urls and f"start_date={add_days_iso(today_iso, 2)}" in grid_urls[-1], grid_urls
         # radar overlay loads the latest RainViewer frame as tiles
         cdp.eval_js(
             "[...document.querySelectorAll('.leaflet-control-layers-overlays label')]"
-            ".find(l => l.textContent.includes('Radar pluie')).querySelector('input').click()"
+            ".find(l => l.textContent.includes('Radar des précipitations')).querySelector('input').click()"
         )
         cdp.wait_for_js("[...document.querySelectorAll('.leaflet-tile')].some(t => t.src.includes('tilecache.rainviewer.com/v2/radar/1766170800'))", timeout=15)
+        cdp.wait_for_js("document.getElementById('weather-radar-time').textContent.includes('Radar')")
+        assert not cdp.eval_js("document.getElementById('radar-play').classList.contains('hidden')")
         assert_no_js_errors(cdp)
 
 
@@ -2340,7 +2388,7 @@ def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> N
         setup_standard_mocks(cdp, today_iso)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
         geo = cdp.eval_js(
             """(() => { const t = document.getElementById('weather-timeline-container').getBoundingClientRect();
               return { vh: Math.round(visualViewport.height), body: Math.round(document.body.getBoundingClientRect().height),
@@ -2355,10 +2403,10 @@ def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> N
         big = cdp.eval_js(
             "(() => { const t = document.getElementById('weather-timeline-container').getBoundingClientRect();"
             " return { h: t.height, bottom: t.bottom, label: document.getElementById('expand-panel-label').textContent,"
-            " temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length }; })()"
+            " temps: document.querySelectorAll('#weather-timeline-svg .mg-temp').length }; })()"
         )
-        assert big["h"] >= geo["chartH"] * 2 and big["bottom"] <= geo["vh"] + 1, f"Expanded chart: {big} vs {geo}"
-        assert "Réduire" in big["label"] and big["temps"] == 3, big
+        assert big["h"] >= geo["chartH"] * 1.5 and big["bottom"] <= geo["vh"] + 1, f"Expanded chart: {big} vs {geo}"
+        assert "Réduire" in big["label"] and big["temps"] >= 1, big
         assert_no_js_errors(cdp)
 
     # Small phone (375x560) with real touch events
@@ -2367,7 +2415,7 @@ def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> N
         setup_standard_mocks(cdp, today_iso)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok' && document.querySelectorAll('#weather-timeline-svg .mg-temp').length >= 1")
         vh = cdp.eval_js("innerHeight")
         assert cdp.eval_js("document.documentElement.scrollWidth") <= 375, "horizontal overflow"
         for _ in range(3):

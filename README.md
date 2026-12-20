@@ -10,10 +10,13 @@ Outil générique de planification de randonnées multi-jours, servi sous
 - **Mes randos** : comptes utilisateurs ; chaque randonnée intéressante s'enregistre dans le
   **profil** de l'utilisateur (persistance côté serveur, SQLite).
 - **Catalogue** : les 6 boucles de 3 jours autour de Pertuis (aussi importées dans le profil Arnaud).
-- **Météo heure par heure sur le tracé** : histogramme pluie / neige, courbe de température, vent
-  (direction + force), nuits au bivouac ; au survol du profil, météo **exacte au point** (heure de
-  passage estimée, position, altitude) ; **calques météo** sur la carte (prévision Open-Meteo à
-  l'heure choisie, radar RainViewer).
+- **Météogramme de la rando** : heure par heure sur tout le séjour (nuits comprises), à la
+  position et à l'altitude du randonneur (en marche, au bivouac) : pictos ciel jour / nuit,
+  barbules de vent (nœuds), nébulosité basse / moyenne / haute avec votre altitude,
+  précipitations pluie / neige (mm/h), température (min / max), minimum de la nuit au bivouac ;
+  survol du profil ou du météogramme = météo exacte de l'heure et marqueur sur la carte.
+- **Calques météo** : radar des précipitations en direct (RainViewer, animation 2 h) et
+  prévision des précipitations Open-Meteo à l'heure choisie (◀ ▶, lecture sur les heures de la rando).
 
 Carte Leaflet 1.9.4, fonds IGN (SCAN 25, Plan IGN v2, Satellite) & OpenTopoMap, profil
 altimétrique SVG interactif, export GPX 1.1.
@@ -34,9 +37,10 @@ hike-planner/
 │       ├── dates.js          # Dates J1..JN (Europe/Paris, horizon 16 jours)
 │       ├── weather.js        # Open-Meteo : parsing et fenêtre de prévision (16 jours)
 │       ├── timing.js         # Horaires de marche (DIN 33466, heure de départ, rythme)
-│       ├── trackweather.js   # Météo le long du tracé (échantillons, interpolation, altitude)
-│       ├── weatherchart.js   # Graphique météo heure par heure (SVG)
-│       └── weathermap.js     # Calques carte : grille Open-Meteo, radar RainViewer
+│       ├── trackweather.js   # Météo le long du tracé, série horaire du séjour (marche + bivouacs)
+│       ├── solar.js          # Hauteur du soleil (jour / nuit)
+│       ├── meteogram.js      # Météogramme SVG (pictos, barbules, nuages, précip., température)
+│       └── weathermap.js     # Calques carte : radar RainViewer, prévision des précipitations
 ├── server/                   # Backend Python 3.11, bibliothèque standard uniquement
 │   ├── hike_server/
 │   │   ├── app.py            # API HTTP : comptes, randonnées par utilisateur, recherches

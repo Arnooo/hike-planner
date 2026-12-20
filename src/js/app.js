@@ -20,23 +20,21 @@ import {
   classifyForecastWindow,
   formatDateLabelFr
 } from './dates.js';
-import {
-  getWeatherCacheKey,
-  parseOpenMeteoForecast,
-  resolveStagesWeather
-} from './weather.js';
+import { resolveStagesWeather } from './weather.js';
 import { computeTimeline, timeAtKm, formatClock, formatDuration, PACE_PRESETS } from './timing.js';
 import {
   pickTrackSamples,
-  buildCombinedWeatherUrl,
-  splitCombinedPayload,
+  buildTrackWeatherUrl,
+  splitTrackPayload,
   indexHourly,
+  buildDayForecastMap,
   weatherAt,
-  buildHourlyBuckets,
+  buildTripHours,
+  absHourOf,
   formatPointWeather
 } from './trackweather.js';
-import { buildWeatherTimelineSvg } from './weatherchart.js';
-import { createRainRadarLayer, createForecastGridLayer } from './weathermap.js';
+import { buildMeteogramSvg } from './meteogram.js';
+import { createRainRadarLayer, createPrecipForecastLayer } from './weathermap.js';
 import * as API from './api.js';
 import { hikeDocToLoop, loopToHikeDoc, formatHikeSummary } from './hikes.js';
 
@@ -239,14 +237,19 @@ updateLayerBadge('IGN Topo 1:25 000 (SCAN 25)', 'bg-emerald-500');
 
 // Couches météo (superposables) : radar observé + grille de prévision à l'heure choisie
 let weatherMapTime = null; // { dateISO, hour }
+let radarFrame = null; // { time, index, count, live }
 const rainRadarLayer = createRainRadarLayer(L);
-const forecastGridLayer = createForecastGridLayer(L, map, () => weatherMapTime);
+const forecastGridLayer = createPrecipForecastLayer(L, map, () => weatherMapTime);
 const WEATHER_OVERLAYS = {
-  'Météo prévue (Open-Meteo, heure choisie)': forecastGridLayer,
-  'Radar pluie (RainViewer, temps réel)': rainRadarLayer
+  'Radar des précipitations (direct)': rainRadarLayer,
+  'Prévision des précipitations (heure choisie)': forecastGridLayer
 };
-forecastGridLayer.on('error', () => showToast('Grille météo Open-Meteo indisponible'));
+forecastGridLayer.on('error', () => showToast('Prévision des précipitations Open-Meteo indisponible'));
 rainRadarLayer.on('error', () => showToast('Radar RainViewer indisponible'));
+rainRadarLayer.on('frame', e => {
+  radarFrame = e;
+  updateWeatherMapLabel();
+});
 forecastGridLayer.on('rendered', () => updateWeatherMapLabel());
 map.on('overlayadd overlayremove', () => updateWeatherMapLabel());
 
@@ -363,30 +366,6 @@ function formatShortDDMM(iso) {
   return `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
 }
 
-function getLoopWeatherReference(loop, routed) {
-  const keyPts = [
-    loop.start.coords,
-    loop.summit.coords,
-    ...(loop.bivouacs || []).map(b => b.coords)
-  ].filter(p => Array.isArray(p) && p.length >= 3);
-  const lat = keyPts.reduce((s, p) => s + p[0], 0) / keyPts.length;
-  const lon = keyPts.reduce((s, p) => s + p[1], 0) / keyPts.length;
-
-  const hasProfile = Boolean(routed && Array.isArray(routed.profile) && routed.profile.length > 0);
-  const hasValidProfileElev = Boolean(
-    hasProfile && routed.stats && routed.stats.altMax > routed.stats.altMin
-  );
-  const elev = hasValidProfileElev
-    ? routed.profile.reduce((s, p) => s + p.alt, 0) / routed.profile.length
-    : keyPts.reduce((s, p) => s + p[2], 0) / keyPts.length;
-
-  return {
-    lat: Number(lat.toFixed(4)),
-    lon: Number(lon.toFixed(4)),
-    elevation: Math.round(elev)
-  };
-}
-
 function samplesCacheKey(samples) {
   let h = 0;
   for (const smp of samples) {
@@ -396,26 +375,17 @@ function samplesCacheKey(samples) {
   return `${samples.length}_${(h >>> 0).toString(36)}`;
 }
 
-function decodeCombinedPayload(payload, sampleCount) {
-  const { ref, samples } = splitCombinedPayload(payload, sampleCount);
-  const forecastByDate = parseOpenMeteoForecast(ref);
-  const seriesList = samples.map(p => indexHourly(p));
-  return { forecastByDate, seriesList };
+function decodeTrackPayload(payload, sampleCount) {
+  const seriesList = splitTrackPayload(payload, sampleCount).map(p => indexHourly(p));
+  return { seriesList, forecastByDate: buildDayForecastMap(seriesList) };
 }
 
-/**
- * Une seule requête Open-Meteo par randonnée : point de référence (cartes J1..JN)
- * + échantillons du tracé (météo horaire à leur position et altitude réelles).
- */
-async function fetchTrackWeatherCached(ref, samples, todayISO) {
-  const baseKey = getWeatherCacheKey(ref.lat, ref.lon, ref.elevation);
-  const cacheKey = `${todayISO}_${baseKey}_${samplesCacheKey(samples)}`;
+/** Une seule requête Open-Meteo par randonnée : tous les échantillons du tracé, à leur altitude. */
+async function fetchTrackWeatherCached(samples, todayISO) {
+  const cacheKey = `${todayISO}_${samplesCacheKey(samples)}`;
   const now = Date.now();
-
   const mem = weatherCache.get(cacheKey);
-  if (mem && now - mem.cachedAt < WEATHER_TTL_MS) {
-    return mem.data;
-  }
+  if (mem && now - mem.cachedAt < WEATHER_TTL_MS) return mem.data;
 
   const storageKey = WEATHER_STORAGE_PREFIX + cacheKey;
   try {
@@ -423,7 +393,7 @@ async function fetchTrackWeatherCached(ref, samples, todayISO) {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.cachedAt === 'number' && now - parsed.cachedAt < WEATHER_TTL_MS && parsed.payload) {
-        const data = decodeCombinedPayload(parsed.payload, samples.length);
+        const data = decodeTrackPayload(parsed.payload, samples.length);
         if (data.forecastByDate.size > 0) {
           weatherCache.set(cacheKey, { cachedAt: parsed.cachedAt, data });
           return data;
@@ -437,19 +407,14 @@ async function fetchTrackWeatherCached(ref, samples, todayISO) {
     } catch (_) {}
   }
 
-  if (weatherInFlight.has(cacheKey)) {
-    return weatherInFlight.get(cacheKey);
-  }
-
+  if (weatherInFlight.has(cacheKey)) return weatherInFlight.get(cacheKey);
   const promise = (async () => {
-    const url = buildCombinedWeatherUrl(ref, samples, 16);
-    const res = await fetchWithTimeout(url, 15000);
+    const res = await fetchWithTimeout(buildTrackWeatherUrl(samples, 16), 15000);
     if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
     const payload = await res.json();
-    const data = decodeCombinedPayload(payload, samples.length);
-    if (!data.forecastByDate || data.forecastByDate.size === 0) {
-      throw new Error('Réponse Open-Meteo vide');
-    }
+    if (payload && payload.error === true) throw new Error(String(payload.reason || 'Open-Meteo'));
+    const data = decodeTrackPayload(payload, samples.length);
+    if (data.forecastByDate.size === 0) throw new Error('Réponse Open-Meteo vide');
     const ts = Date.now();
     weatherCache.set(cacheKey, { cachedAt: ts, data });
     try {
@@ -457,7 +422,6 @@ async function fetchTrackWeatherCached(ref, samples, todayISO) {
     } catch (_) {}
     return data;
   })();
-
   weatherInFlight.set(cacheKey, promise);
   try {
     return await promise;
@@ -528,7 +492,7 @@ function renderWeatherBand(state) {
 
   if (state.loading) {
     statusEl.className = 'text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2 bg-sky-50 text-sky-800 border-sky-200';
-    statusEl.textContent = `Chargement météo Open-Meteo (alt. réf. ${state.ref.elevation} m)...`;
+    statusEl.textContent = `Chargement météo Open-Meteo (${state.samples.length} points du tracé, à leur altitude)...`;
   } else if (state.resolved?.status === 'ok') {
     statusEl.className = 'hidden text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2';
     statusEl.textContent = '';
@@ -557,23 +521,22 @@ function renderWeatherBand(state) {
 // -------------------------------------------------------------------------
 // Météo heure par heure le long du tracé (graphique + survol + carte)
 // -------------------------------------------------------------------------
-let currentTimeline = null; // { timeline, buckets, nights }
+let currentTimeline = null; // { timeline, hours, nights, mg }
 
 function computeTrackTimeline(state) {
   if (!state?.routed?.profile?.length) return null;
   const paceFactor = (PACE_PRESETS[settings.pace] || PACE_PRESETS.normal).factor;
   const timeline = computeTimeline(state.routed.profile, { startHour: settings.startHour, paceFactor });
   const series = state.seriesList && !state.loading ? state.seriesList : [];
-  const { buckets, nights } = buildHourlyBuckets(
-    state.routed.profile, timeline, state.stageDates, state.samples || [], series
+  const datesUnknown = !state.stageDates?.length;
+  // invalid start date: keep the hourly structure (passage times, notes) on a placeholder calendar
+  const stageDates = datesUnknown
+    ? mapStageDates(getTodayParisISO(), state.routed.stages.length)
+    : state.stageDates;
+  const { hours, nights } = buildTripHours(
+    state.routed.profile, timeline, stageDates, state.samples || [], datesUnknown ? [] : series
   );
-  return { timeline, buckets, nights };
-}
-
-function timelineXScale(routed, width) {
-  const plotW = width - PROFILE_PADDING.left - PROFILE_PADDING.right;
-  const maxKm = routed.stats.distanceKm || 1;
-  return km => PROFILE_PADDING.left + (km / maxKm) * plotW;
+  return { timeline, hours, nights, mg: null, datesUnknown };
 }
 
 function renderWeatherTimeline() {
@@ -592,24 +555,29 @@ function renderWeatherTimeline() {
   updateStageDurations();
   const width = container.clientWidth;
   const height = container.clientHeight;
-  if (!width || !height || !currentTimeline?.buckets) return;
-  const dayNotes = Object.fromEntries(
-    currentTimeline.timeline.days.map(d => [d.day, dayWeatherNote(state, d.day)])
-  );
-  svg.innerHTML = buildWeatherTimelineSvg({
-    buckets: currentTimeline.buckets,
+  if (!width || !height || !currentTimeline?.hours?.length) {
+    svg.innerHTML = '';
+    return;
+  }
+  const days = currentTimeline.timeline.days;
+  const mg = buildMeteogramSvg({
+    hours: currentTimeline.hours,
     nights: currentTimeline.nights,
-    days: currentTimeline.timeline.days,
-    dayNotes,
+    days,
+    dayColors: Object.fromEntries(state.routed.stages.map(st => [st.day, st.color || dayColor(st.day)])),
+    dayNotes: Object.fromEntries(days.map(d => [d.day, dayWeatherNote(state, d.day)])),
+    hideDates: currentTimeline.datesUnknown,
     width,
-    height,
-    xScale: timelineXScale(state.routed, width),
-    padLeft: PROFILE_PADDING.left,
-    padRight: PROFILE_PADDING.right
+    height
   });
-  if (!weatherMapTime || !state.stageDates.some(sd => sd.dateISO === weatherMapTime.dateISO)) {
-    const first = currentTimeline.buckets.find(b => b.weather);
-    if (first) setWeatherMapTime(first.dateISO, first.hour);
+  currentTimeline.mg = mg;
+  svg.innerHTML = mg.svg;
+  const valid = currentTimeline.hours.filter(h => h.weather);
+  if (valid.length && (!weatherMapTime || !valid.some(h => h.dateISO === weatherMapTime.dateISO && h.hour === weatherMapTime.hour))) {
+    const firstWalk = valid.find(h => h.phase === 'walk') || valid[0];
+    setWeatherMapTime(firstWalk.dateISO, firstWalk.hour);
+  } else {
+    updateWeatherMapLabel();
   }
 }
 
@@ -632,15 +600,61 @@ function setWeatherMapTime(dateISO, hour) {
   if (map.hasLayer(forecastGridLayer)) forecastGridLayer.refresh();
 }
 
+/** Heures du séjour disponibles pour la prévision carte (celles qui ont des données). */
+function mapTimeSteps() {
+  return (currentTimeline?.hours || []).filter(h => h.weather);
+}
+
+function stepWeatherMapTime(delta) {
+  const steps = mapTimeSteps();
+  if (!steps.length) return false;
+  let i = steps.findIndex(h => weatherMapTime && h.dateISO === weatherMapTime.dateISO && h.hour === weatherMapTime.hour);
+  i = i < 0 ? 0 : Math.max(0, Math.min(steps.length - 1, i + delta));
+  setWeatherMapTime(steps[i].dateISO, steps[i].hour);
+  highlightMeteogramHour(steps[i]);
+  return i > 0 && i < steps.length - 1;
+}
+
+let mapPlayTimer = null;
+function toggleMapPlay() {
+  if (mapPlayTimer) {
+    clearInterval(mapPlayTimer);
+    mapPlayTimer = null;
+  } else {
+    if (!map.hasLayer(forecastGridLayer)) forecastGridLayer.addTo(map);
+    mapPlayTimer = setInterval(() => {
+      if (!stepWeatherMapTime(1)) {
+        clearInterval(mapPlayTimer);
+        mapPlayTimer = null;
+        updateWeatherMapLabel();
+      }
+    }, 1200);
+  }
+  updateWeatherMapLabel();
+}
+
 function updateWeatherMapLabel() {
   const el = document.getElementById('weather-map-time');
-  if (!el) return;
-  if (!weatherMapTime) {
-    el.textContent = '';
-    return;
+  const radarEl = document.getElementById('weather-radar-time');
+  if (el) {
+    const active = map.hasLayer(forecastGridLayer);
+    el.textContent = weatherMapTime
+      ? `${active ? 'Prévision précip.' : 'Prévision précip. (calque inactif)'} : ${formatDateLabelFr(weatherMapTime.dateISO)} ${String(weatherMapTime.hour).padStart(2, '0')}h`
+      : 'Prévision précip. : —';
   }
-  const active = map.hasLayer(forecastGridLayer);
-  el.textContent = `${active ? '🗺 Carte météo' : '🗺 Carte météo (calque désactivé)'} : ${formatDateLabelFr(weatherMapTime.dateISO)} ${String(weatherMapTime.hour).padStart(2, '0')}h`;
+  const playBtn = document.getElementById('map-time-play');
+  if (playBtn) playBtn.textContent = mapPlayTimer ? '⏸' : '⏵';
+  if (radarEl) {
+    if (map.hasLayer(rainRadarLayer) && radarFrame) {
+      const t = new Date(radarFrame.time * 1000);
+      const hhmm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+      radarEl.textContent = `Radar ${hhmm}${radarFrame.live ? ' (dernière image)' : ''}`;
+    } else {
+      radarEl.textContent = '';
+    }
+  }
+  const radarBtn = document.getElementById('radar-play');
+  if (radarBtn) radarBtn.classList.toggle('hidden', !map.hasLayer(rainRadarLayer));
 }
 
 function pointWeatherAtKm(km, alt) {
@@ -654,18 +668,67 @@ function pointWeatherAtKm(km, alt) {
   return { t, sd, w };
 }
 
+/** Curseur du météogramme à l'heure de passage au km `km` (null = masquer). */
 function updateTimelineHover(km) {
-  const line = document.getElementById('wx-hover-line');
-  const container = document.getElementById('weather-timeline-container');
-  if (!line || !container || !currentWeatherState?.routed) return;
+  const line = document.getElementById('mg-hover-line');
+  if (!line || !currentTimeline?.mg || !currentWeatherState?.routed) return;
   if (km === null) {
     line.setAttribute('opacity', '0');
     return;
   }
-  const x = timelineXScale(currentWeatherState.routed, container.clientWidth)(km);
+  const t = timeAtKm(currentWeatherState.routed.profile, currentTimeline.timeline, km);
+  if (!t) return;
+  const x = currentTimeline.mg.xOfAbs(absHourOf(t.day, t.hour));
   line.setAttribute('x1', x);
   line.setAttribute('x2', x);
-  line.setAttribute('opacity', '0.55');
+  line.setAttribute('opacity', '0.6');
+}
+
+function meteogramHourAtClientX(clientX) {
+  const container = document.getElementById('weather-timeline-container');
+  if (!container || !currentTimeline?.mg) return null;
+  const rect = container.getBoundingClientRect();
+  const abs = Math.floor(currentTimeline.mg.absOfX(clientX - rect.left));
+  return currentTimeline.hours.find(h => h.absHour === abs) || null;
+}
+
+function highlightMeteogramHour(h) {
+  const col = document.getElementById('mg-hover-col');
+  if (!col || !currentTimeline?.mg) return;
+  if (!h) {
+    col.setAttribute('opacity', '0');
+    return;
+  }
+  col.setAttribute('x', currentTimeline.mg.xOfAbs(h.absHour));
+  col.setAttribute('opacity', '0.08');
+}
+
+/** Survol du météogramme : météo de l'heure à la position du randonneur, marqueur sur la carte. */
+function onMeteogramHover(clientX) {
+  const h = meteogramHourAtClientX(clientX);
+  const readout = document.getElementById('weather-readout');
+  highlightMeteogramHour(h);
+  if (!h || !readout) return;
+  const where = h.phase === 'walk'
+    ? `J${h.day} en marche, km ${h.km.toFixed(1)}`
+    : h.phase === 'bivouac' ? `Bivouac ${h.bivouac}` : h.phase === 'before' ? 'Avant le départ' : 'Arrivée';
+  const clock = `${formatDateLabelFr(h.dateISO)} ${String(h.hour).padStart(2, '0')}h`;
+  readout.textContent = h.weather
+    ? `${where} · ${formatPointWeather(h.weather, { clock, alt: h.alt })}`
+    : `${where} · ${clock} · pas de prévision`;
+  readout.classList.remove('hidden');
+  hoverMarker.setLatLng([h.lat, h.lon]);
+  if (!map.hasLayer(hoverMarker)) hoverMarker.addTo(map);
+}
+
+function onMeteogramLeave() {
+  highlightMeteogramHour(null);
+  const readout = document.getElementById('weather-readout');
+  if (readout && lastHoverClientX === null) {
+    readout.classList.add('hidden');
+    readout.textContent = '';
+  }
+  if (lastHoverClientX === null && map.hasLayer(hoverMarker)) map.removeLayer(hoverMarker);
 }
 
 async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
@@ -675,9 +738,8 @@ async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
   const dayCount = routed.stages.length;
   const stageDates = mapStageDates(selectedStartDate, dayCount);
   const windowInfo = classifyForecastWindow(selectedStartDate, todayISO, 16, dayCount);
-  const ref = getLoopWeatherReference(loop, routed);
   const samples = pickTrackSamples(routed.profile);
-  const base = { loopId: loop.id, routed, ref, stageDates, windowInfo, samples, seriesList: null };
+  const base = { loopId: loop.id, routed, stageDates, windowInfo, samples, seriesList: null };
 
   if (windowInfo.availableDays.length === 0) {
     const resolved = resolveStagesWeather(null, stageDates, windowInfo);
@@ -690,7 +752,7 @@ async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
   renderWeatherBand(currentWeatherState);
 
   try {
-    const { forecastByDate, seriesList } = await fetchTrackWeatherCached(ref, samples, todayISO);
+    const { forecastByDate, seriesList } = await fetchTrackWeatherCached(samples, todayISO);
     if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
     const resolved = resolveStagesWeather(forecastByDate, stageDates, windowInfo);
     currentWeatherState = { ...base, seriesList, resolved, loading: false };
@@ -2137,23 +2199,33 @@ paceSelect.addEventListener('change', () => {
   saveSettings({ pace: paceSelect.value });
   renderWeatherTimeline();
 });
-document.getElementById('weather-timeline-container').addEventListener('click', e => {
-  if (!currentTimeline?.buckets?.length || !currentWeatherState?.routed) return;
-  const rect = e.currentTarget.getBoundingClientRect();
-  const km = hoverClientXToKm({
-    clientX: e.clientX,
-    rectLeft: rect.left,
-    width: rect.width,
-    maxKm: currentWeatherState.routed.stats.distanceKm || 1
-  });
-  const b = currentTimeline.buckets.find(x => km >= x.kmStart && km <= x.kmEnd) || null;
-  if (b?.dateISO) {
-    setWeatherMapTime(b.dateISO, b.hour);
-    if (!map.hasLayer(forecastGridLayer)) {
-      forecastGridLayer.addTo(map);
-      showToast('Calque « Météo prévue » activé à cette heure');
-    }
+const meteogramEl = document.getElementById('weather-timeline-container');
+meteogramEl.addEventListener('mousemove', e => onMeteogramHover(e.clientX));
+meteogramEl.addEventListener('mouseleave', onMeteogramLeave);
+meteogramEl.addEventListener('touchmove', e => {
+  if (e.touches?.length) onMeteogramHover(e.touches[0].clientX);
+}, { passive: true });
+meteogramEl.addEventListener('click', e => {
+  const h = meteogramHourAtClientX(e.clientX);
+  if (!h?.weather) return;
+  setWeatherMapTime(h.dateISO, h.hour);
+  if (!map.hasLayer(forecastGridLayer)) {
+    forecastGridLayer.addTo(map);
+    showToast('Calque « Prévision des précipitations » activé à cette heure');
   }
+});
+document.getElementById('map-time-prev').addEventListener('click', () => {
+  if (!map.hasLayer(forecastGridLayer)) forecastGridLayer.addTo(map);
+  stepWeatherMapTime(-1);
+});
+document.getElementById('map-time-next').addEventListener('click', () => {
+  if (!map.hasLayer(forecastGridLayer)) forecastGridLayer.addTo(map);
+  stepWeatherMapTime(1);
+});
+document.getElementById('map-time-play').addEventListener('click', toggleMapPlay);
+document.getElementById('radar-play').addEventListener('click', () => {
+  if (rainRadarLayer.isPlaying()) rainRadarLayer.stop();
+  else rainRadarLayer.play();
 });
 
 // Compatibilité globale optionnelle pour inspection / débogage

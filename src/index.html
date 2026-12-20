@@ -90,13 +90,13 @@
       #sidebar-content { flex: none; overflow: visible; }
       #sidebar > :last-child { padding-bottom: calc(0.875rem + env(safe-area-inset-bottom)); }
       /* La météo passe avant la carte : panneau jusqu'à 64 % de l'écran (88 % agrandi). */
-      #elevation-container { height: 88px; }
-      #weather-timeline-container { height: 92px; }
+      #elevation-container { height: 84px; }
+      #weather-timeline-container { height: 178px; }
     }
     @media (max-width: 767px), (max-height: 560px) {
       #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.64); }
       body.panel-expanded #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.88); }
-      body.panel-expanded #weather-timeline-container { height: calc(var(--app-h, 100vh) * 0.36); }
+      body.panel-expanded #weather-timeline-container { height: calc(var(--app-h, 100vh) * 0.45); }
       body.panel-expanded #elevation-container { height: calc(var(--app-h, 100vh) * 0.2); }
       #elevation-body {
         min-height: 0;
@@ -350,11 +350,13 @@
           <div id="weather-timeline-wrap" class="hidden w-full flex flex-col gap-1">
             <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-slate-600">
               <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                <span class="font-bold uppercase tracking-wide text-slate-700">Météo heure par heure sur le tracé</span>
-                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-blue-600/60 inline-block"></span>pluie (mm)</span>
-                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-purple-500/60 inline-block"></span>neige (cm)</span>
-                <span class="inline-flex items-center gap-1"><span class="w-3 h-0.5 bg-red-600 inline-block"></span>temp. (°C)</span>
-                <span>↑ vent (km/h)</span>
+                <span class="font-bold uppercase tracking-wide text-slate-700">Météogramme de la rando</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 h-0.5 bg-red-600 inline-block"></span>temp. °C</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-blue-600/80 inline-block"></span>pluie mm/h</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-violet-400 inline-block"></span>neige</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-slate-600/40 inline-block"></span>nuages bas / moyens / hauts</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 border-t border-dashed border-amber-800 inline-block"></span>votre altitude</span>
+                <span>barbules : vent (nœuds)</span>
               </div>
               <div class="flex items-center gap-2">
                 <label class="inline-flex items-center gap-1">Départ
@@ -368,10 +370,31 @@
                   </select></label>
               </div>
             </div>
-            <div id="weather-timeline-container" class="relative w-full h-[96px] sm:h-[108px] cursor-pointer" title="Cliquez sur une heure pour afficher la carte météo de cette heure">
+            <div id="weather-timeline-container" class="relative w-full h-[210px] cursor-crosshair"
+              title="Survolez une heure : météo à la position du randonneur ; cliquez pour la carte des précipitations prévues">
               <svg id="weather-timeline-svg" class="w-full h-full overflow-visible"></svg>
             </div>
-            <div id="weather-map-time" class="text-[10px] text-slate-500 px-1"></div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-600 px-1">
+              <span class="inline-flex items-center gap-1">
+                <button id="map-time-prev" type="button" title="Heure précédente" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">◀</button>
+                <span id="weather-map-time" class="font-semibold text-slate-700"></span>
+                <button id="map-time-next" type="button" title="Heure suivante" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">▶</button>
+                <button id="map-time-play" type="button" title="Animer la prévision sur les heures de la rando" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">⏵</button>
+              </span>
+              <span class="inline-flex items-center gap-1" title="Intensité des précipitations (mm/h)">
+                <span class="w-3 h-2 inline-block" style="background:#93c5fd"></span>0,1
+                <span class="w-3 h-2 inline-block" style="background:#3b82f6"></span>0,5
+                <span class="w-3 h-2 inline-block" style="background:#22c55e"></span>1
+                <span class="w-3 h-2 inline-block" style="background:#facc15"></span>2
+                <span class="w-3 h-2 inline-block" style="background:#f97316"></span>4
+                <span class="w-3 h-2 inline-block" style="background:#dc2626"></span>8+
+                <span class="w-3 h-2 inline-block ml-1" style="background:#a78bfa"></span>neige
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <span id="weather-radar-time" class="font-semibold text-sky-800"></span>
+                <button id="radar-play" type="button" title="Animer le radar (2 dernières heures)" class="hidden px-1.5 py-0.5 rounded border border-sky-300 text-sky-800 hover:bg-sky-50">⏵ radar 2 h</button>
+              </span>
+            </div>
           </div>
         </div>
       </div>
