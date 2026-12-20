@@ -236,3 +236,26 @@ test('track weather request stays within Open-Meteo fair-use weights (≤ 10 hou
   assert.ok(TRACK_HOURLY_VARS.length <= 10, `${TRACK_HOURLY_VARS.length} hourly variables`);
   assert.ok(MAX_TRACK_SAMPLES <= 16);
 });
+
+test('days without forecast get a note and separators are identifiable', () => {
+  const buckets = [
+    { day: 1, hour: 8, kmStart: 0, kmEnd: 4, kmMid: 2, weather: { tempC: 3, rainMm: 0, snowCm: 0, windKmh: 10, gustKmh: 12, windDirDeg: 90 } },
+    { day: 1, hour: 9, kmStart: 4, kmEnd: 8, kmMid: 6, weather: { tempC: 4, rainMm: 0, snowCm: 0, windKmh: 10, gustKmh: 12, windDirDeg: 90 } },
+    { day: 2, hour: 8, kmStart: 8, kmEnd: 12, kmMid: 10, weather: null },
+    { day: 2, hour: 9, kmStart: 12, kmEnd: 16, kmMid: 14, weather: null }
+  ];
+  const svg = buildWeatherTimelineSvg({
+    buckets,
+    days: [{ day: 1, startKm: 0, endKm: 8 }, { day: 2, startKm: 8, endKm: 16 }],
+    dayNotes: { 1: 'ignored (has weather)', 2: 'Hors fenêtre (16 j)' },
+    width: 600,
+    height: 110,
+    xScale: km => 42 + km * 30,
+    padLeft: 42,
+    padRight: 14
+  });
+  assert.equal((svg.match(/class="wx-day-note"/g) || []).length, 1);
+  assert.ok(svg.includes('J2 · Hors fenêtre (16 j)'));
+  assert.ok(/class="wx-daysep" data-day="2" x1="282.0"/.test(svg));
+  assert.ok(svg.includes('>8h<') && svg.includes('>9h<'), 'passage hours are still shown without weather');
+});

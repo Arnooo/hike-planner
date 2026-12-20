@@ -32,7 +32,7 @@ hike-planner/
 │       ├── routing.js        # Routage BRouter → IGN BD TOPO + RGE Alti (sans DOM)
 │       ├── geo.js            # Géométrie, stats, profil SVG, GPX 1.1
 │       ├── dates.js          # Dates J1..JN (Europe/Paris, horizon 16 jours)
-│       ├── weather.js        # Open-Meteo : prévisions journalières par étape
+│       ├── weather.js        # Open-Meteo : parsing et fenêtre de prévision (16 jours)
 │       ├── timing.js         # Horaires de marche (DIN 33466, heure de départ, rythme)
 │       ├── trackweather.js   # Météo le long du tracé (échantillons, interpolation, altitude)
 │       ├── weatherchart.js   # Graphique météo heure par heure (SVG)
@@ -88,7 +88,7 @@ Connexions et inscriptions sont limitées par IP.
 ```bash
 npm run build          # src/ -> dist/
 npm test               # tests unitaires JS + backend
-npm run test:e2e       # 72 tests navigateur (Tiers 1-6), backend embarqué
+npm run test:e2e       # 73 tests navigateur (Tiers 1-6), backend embarqué
 npm run serve          # API + dist/ en local sur http://127.0.0.1:8790/hike-planner/
 
 # Comptes et randonnées (mot de passe lu sur stdin)

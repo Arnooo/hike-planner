@@ -23,8 +23,7 @@ import {
 import {
   getWeatherCacheKey,
   parseOpenMeteoForecast,
-  resolveStagesWeather,
-  formatHoverWeatherText
+  resolveStagesWeather
 } from './weather.js';
 import { computeTimeline, timeAtKm, formatClock, formatDuration, PACE_PRESETS } from './timing.js';
 import {
@@ -355,21 +354,6 @@ const weatherInFlight = new Map();
 const WEATHER_STORAGE_PREFIX = 'meteo_om_v1_';
 const WEATHER_TTL_MS = 20 * 60 * 1000;
 
-const DAY_THEMES = {
-  1: { accent: '#2563eb', pillCls: 'bg-blue-600 text-white', activeCls: 'ring-2 ring-inset ring-blue-500 bg-blue-50/90' },
-  2: { accent: '#ea580c', pillCls: 'bg-orange-600 text-white', activeCls: 'ring-2 ring-inset ring-orange-500 bg-orange-50/90' },
-  3: { accent: '#16a34a', pillCls: 'bg-emerald-600 text-white', activeCls: 'ring-2 ring-inset ring-emerald-600 bg-emerald-50/90' }
-};
-
-function dayTheme(day) {
-  return DAY_THEMES[day] || {
-    accent: dayColor(day),
-    pillCls: 'text-white',
-    pillStyle: `background:${dayColor(day)}`,
-    activeCls: 'ring-2 ring-inset ring-slate-500 bg-slate-100'
-  };
-}
-
 function currentDayCount() {
   return currentRoutedData?.stages?.length || 3;
 }
@@ -519,49 +503,28 @@ function updateDateSelectorUI(startDateISO) {
   });
 }
 
-function syncWeatherGridColumns(stageSpans) {
-  const grid = document.getElementById('weather-cards-grid');
-  if (!grid || !Array.isArray(stageSpans) || stageSpans.length === 0) return;
-  const pcts = stageSpans.map(s => Number((s.fraction * 100).toFixed(4)));
-  const head = pcts.slice(0, -1);
-  const last = Number(Math.max(0, 100 - head.reduce((a, b) => a + b, 0)).toFixed(4));
-  grid.style.setProperty(
-    '--weather-cols',
-    [...head, last].map(p => `minmax(0, ${p}%)`).join(' ')
-  );
-  grid.style.setProperty('--weather-count', String(stageSpans.length));
-}
-
-function setActiveWeatherDay(activeDay) {
-  document.querySelectorAll('#weather-cards-grid .weather-day-card').forEach(card => {
-    const day = Number(card.dataset.day);
-    const theme = dayTheme(day);
-    const clsList = theme.activeCls.split(' ');
-    if (day === activeDay) {
-      card.dataset.active = 'true';
-      card.setAttribute('aria-current', 'true');
-      card.classList.remove('bg-slate-50/80');
-      card.classList.add(...clsList);
-    } else {
-      delete card.dataset.active;
-      card.removeAttribute('aria-current');
-      card.classList.remove(...clsList);
-      card.classList.add('bg-slate-50/80');
-    }
-  });
+/** Libellé d'état d'un jour sans prévision horaire (passé, hors fenêtre, erreur…). */
+function dayWeatherNote(state, day) {
+  if (!state) return '';
+  if (state.loading) return 'Chargement météo…';
+  if (state.windowInfo?.status === 'invalid') return 'Date invalide';
+  if (state.resolved?.status === 'error') return 'Météo indisponible';
+  const sd = state.stageDates?.find(x => x.day === day);
+  if (state.windowInfo?.minDateISO && sd?.dateISO && sd.dateISO < state.windowInfo.minDateISO) return 'Date passée';
+  return 'Hors fenêtre (16 j)';
 }
 
 function renderWeatherBand(state) {
   const band = document.getElementById('weather-band');
   const statusEl = document.getElementById('weather-status');
-  const grid = document.getElementById('weather-cards-grid');
-  if (!band || !statusEl || !grid || !state) return;
+  if (!band || !statusEl || !state) return;
 
   band.classList.remove('hidden');
   band.dataset.weatherLoading = state.loading ? 'true' : 'false';
-
-  const spans = lastProfileLayout?.stageSpans || computeStageKmSpans(state.routed);
-  syncWeatherGridColumns(spans);
+  // Observable per-day forecast availability ("1:ok 2:ok 3:out"), used by the E2E suite.
+  band.dataset.weatherDays = (state.stageDates || [])
+    .map(sd => `${sd.day}:${state.loading ? 'loading' : state.resolved?.days?.[sd.day] ? 'ok' : 'out'}`)
+    .join(' ');
 
   if (state.loading) {
     statusEl.className = 'text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2 bg-sky-50 text-sky-800 border-sky-200';
@@ -585,77 +548,6 @@ function renderWeatherBand(state) {
     statusEl.textContent = state.resolved?.noticeFr || 'Prévisions hors fenêtre Open-Meteo (16 jours).';
   }
 
-  const n = state.routed?.stages?.length || 3;
-  const isInvalidDate = state.windowInfo?.status === 'invalid';
-  const stageDates = state.stageDates && state.stageDates.length === n
-    ? state.stageDates
-    : Array.from({ length: n }, (_, i) => ({ day: i + 1, dateISO: '', labelFr: '' }));
-
-  const radiusFor = day => {
-    if (n === 1) return 'rounded-lg border border-slate-200';
-    if (day === 1) return 'rounded-lg sm:rounded-none sm:rounded-l-lg border border-slate-200';
-    if (day === n) return 'rounded-lg sm:rounded-none sm:rounded-r-lg border border-slate-200 sm:border-l-0';
-    return 'rounded-lg sm:rounded-none border border-slate-200 sm:border-l-0';
-  };
-
-  grid.innerHTML = stageDates
-    .map(sd => {
-      const day = sd.day;
-      const theme = dayTheme(day);
-      const ddmm = formatShortDDMM(sd.dateISO);
-      const shortWeekday = sd.labelFr ? sd.labelFr.split(' ')[0] : '';
-      const dateHeader = isInvalidDate
-        ? ''
-        : (ddmm ? `${shortWeekday} ${ddmm}`.trim() : (sd.labelFr && sd.labelFr !== `J${day}` ? sd.labelFr : ''));
-      const w = state.resolved?.days?.[day] || null;
-
-      let bodyHtml;
-      if (state.loading) {
-        bodyHtml = `
-          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight mt-0.5 text-slate-400">
-            <span class="font-bold whitespace-nowrap">-- / --</span>
-            <span class="whitespace-nowrap">☁ --</span>
-          </div>
-          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight text-slate-400">
-            <span class="whitespace-nowrap">💧 --</span>
-            <span class="whitespace-nowrap">❄ --</span>
-          </div>
-        `;
-      } else if (w) {
-        bodyHtml = `
-          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight mt-0.5">
-            <span class="font-bold text-slate-900 whitespace-nowrap">${Math.round(w.tempMinC)}/${Math.round(w.tempMaxC)}°C</span>
-            <span class="text-slate-600 whitespace-nowrap" title="Couverture nuageuse">☁ ${Math.round(w.cloudPct)}%</span>
-          </div>
-          <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] leading-tight text-slate-600">
-            <span class="whitespace-nowrap" title="Pluie">💧 ${w.rainMm.toFixed(1)} mm</span>
-            <span class="whitespace-nowrap" title="Neige">❄ ${w.snowfallCm.toFixed(1)} cm</span>
-          </div>
-        `;
-      } else if (isInvalidDate) {
-        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Date invalide</div>`;
-      } else if (state.resolved?.status === 'error') {
-        bodyHtml = `<div class="text-[10px] font-medium text-rose-700 mt-1 leading-tight">Indisponible</div>`;
-      } else if (state.windowInfo?.minDateISO && sd.dateISO && sd.dateISO < state.windowInfo.minDateISO) {
-        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Date passée</div>`;
-      } else {
-        bodyHtml = `<div class="text-[10px] font-medium text-amber-800 mt-1 leading-tight">Hors fenêtre (16 j)</div>`;
-      }
-
-      return `
-        <div class="weather-day-card bg-slate-50/80 ${radiusFor(day)} px-1.5 sm:px-2 py-1.5 flex flex-col justify-between gap-0.5 overflow-hidden transition-colors"
-             data-day="${day}" style="border-top: 2px solid ${theme.accent}">
-          <div class="flex items-center justify-between gap-1 min-w-0">
-            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 leading-none ${theme.pillCls}" ${theme.pillStyle ? `style="${theme.pillStyle}"` : ''}>J${day}</span>
-            ${dateHeader ? `<span class="text-[10px] sm:text-[11px] font-semibold text-slate-600 truncate">${dateHeader}</span>` : ''}
-          </div>
-          ${bodyHtml}
-        </div>
-      `;
-    })
-    .join('');
-
-  setActiveWeatherDay(null);
   renderWeatherTimeline();
   if (!state.loading && !isElevationCollapsed && lastHoverClientX !== null && typeof activeHoverUpdate === 'function') {
     activeHoverUpdate();
@@ -671,13 +563,10 @@ function computeTrackTimeline(state) {
   if (!state?.routed?.profile?.length) return null;
   const paceFactor = (PACE_PRESETS[settings.pace] || PACE_PRESETS.normal).factor;
   const timeline = computeTimeline(state.routed.profile, { startHour: settings.startHour, paceFactor });
-  let buckets = [];
-  let nights = [];
-  if (state.seriesList && state.samples && !state.loading) {
-    ({ buckets, nights } = buildHourlyBuckets(
-      state.routed.profile, timeline, state.stageDates, state.samples, state.seriesList
-    ));
-  }
+  const series = state.seriesList && !state.loading ? state.seriesList : [];
+  const { buckets, nights } = buildHourlyBuckets(
+    state.routed.profile, timeline, state.stageDates, state.samples || [], series
+  );
   return { timeline, buckets, nights };
 }
 
@@ -691,7 +580,6 @@ function renderWeatherTimeline() {
   const wrap = document.getElementById('weather-timeline-wrap');
   const container = document.getElementById('weather-timeline-container');
   const svg = document.getElementById('weather-timeline-svg');
-  const note = document.getElementById('weather-timeline-note');
   if (!wrap || !container || !svg) return;
   const state = currentWeatherState;
   if (!state || !state.routed) {
@@ -704,23 +592,15 @@ function renderWeatherTimeline() {
   updateStageDurations();
   const width = container.clientWidth;
   const height = container.clientHeight;
-  const withWeather = currentTimeline?.buckets?.some(b => b.weather);
-  if (!withWeather) {
-    svg.innerHTML = '';
-    if (note) {
-      note.classList.remove('hidden');
-      note.textContent = state.loading
-        ? 'Chargement de la météo heure par heure le long du tracé…'
-        : 'Météo horaire indisponible pour ces dates (fenêtre Open-Meteo de 16 jours).';
-    }
-    return;
-  }
-  if (note) note.classList.add('hidden');
-  if (!width || !height) return;
+  if (!width || !height || !currentTimeline?.buckets) return;
+  const dayNotes = Object.fromEntries(
+    currentTimeline.timeline.days.map(d => [d.day, dayWeatherNote(state, d.day)])
+  );
   svg.innerHTML = buildWeatherTimelineSvg({
     buckets: currentTimeline.buckets,
     nights: currentTimeline.nights,
     days: currentTimeline.timeline.days,
+    dayNotes,
     width,
     height,
     xScale: timelineXScale(state.routed, width),
@@ -830,28 +710,21 @@ appHooks.onGlobalRendered = () => {
   lastProfileLayout = null;
   lastHoverClientX = null;
   activeHoverUpdate = null;
-  setActiveWeatherDay(null);
   const band = document.getElementById('weather-band');
   const statusEl = document.getElementById('weather-status');
-  const grid = document.getElementById('weather-cards-grid');
   const weatherReadout = document.getElementById('weather-readout');
-  const pointReadout = document.getElementById('weather-point-readout');
   if (band) {
     band.classList.add('hidden');
     delete band.dataset.weatherLoading;
+    delete band.dataset.weatherDays;
   }
   if (statusEl) {
     statusEl.classList.add('hidden');
     statusEl.textContent = '';
   }
-  if (grid) grid.innerHTML = '';
   if (weatherReadout) {
     weatherReadout.classList.add('hidden');
     weatherReadout.textContent = '';
-  }
-  if (pointReadout) {
-    pointReadout.classList.add('hidden');
-    pointReadout.textContent = '';
   }
   renderWeatherTimeline();
 };
@@ -862,67 +735,40 @@ appHooks.onLoopRendered = (loop, routed, seq) => {
 
 appHooks.onProfileLayout = (_routed, layout) => {
   lastProfileLayout = layout;
-  syncWeatherGridColumns(layout?.stageSpans);
   renderWeatherTimeline();
 };
 
+/** Bandeau de survol : météo exacte au point (heure de passage, altitude), sinon l'état du jour. */
 appHooks.onProfileHover = ({ day, baseText, km, alt }) => {
   const weatherReadout = document.getElementById('weather-readout');
-  const pointReadout = document.getElementById('weather-point-readout');
-  if (weatherReadout && currentWeatherState) {
-    const sd = currentWeatherState.stageDates?.[day - 1];
-    const ddmm = sd ? formatShortDDMM(sd.dateISO) : '';
-    const dateLabel = sd
-      ? (sd.labelFr.includes(ddmm) ? sd.labelFr : `${sd.labelFr} (${ddmm})`)
-      : `J${day}`;
-    if (currentWeatherState.loading) {
-      weatherReadout.textContent = `${dateLabel} • Chargement météo...`;
+  const state = currentWeatherState;
+  if (weatherReadout && state) {
+    const sd = state.stageDates?.find(x => x.day === day);
+    const dayLabel = sd?.labelFr ? `J${day} ${sd.labelFr}` : `J${day}`;
+    const pw = !state.loading && Number.isFinite(km) ? pointWeatherAtKm(km, alt) : null;
+    if (pw?.w) {
+      weatherReadout.textContent = `${dayLabel} · ${formatPointWeather(pw.w, { clock: formatClock(pw.t.hour), alt })}`;
+      setWeatherMapTime(pw.sd.dateISO, pw.t.hour);
     } else {
-      const dayInfo = currentWeatherState.resolved?.days?.[day] || null;
-      let statusOpt = currentWeatherState.resolved?.status;
-      if (currentWeatherState.windowInfo?.status === 'invalid') {
-        statusOpt = 'invalid';
-      } else if (!dayInfo && statusOpt !== 'error') {
-        statusOpt = currentWeatherState.windowInfo?.minDateISO && sd?.dateISO && sd.dateISO < currentWeatherState.windowInfo.minDateISO
-          ? 'past'
-          : 'beyond-horizon';
-      }
-      weatherReadout.textContent = formatHoverWeatherText(dayInfo, dateLabel, { status: statusOpt });
+      const t = currentTimeline && Number.isFinite(km)
+        ? timeAtKm(state.routed.profile, currentTimeline.timeline, km)
+        : null;
+      const clock = t ? ` · passage ${formatClock(t.hour)}` : '';
+      weatherReadout.textContent = `${dayLabel}${clock} · ${dayWeatherNote(state, day)}`;
     }
     weatherReadout.classList.remove('hidden');
   }
-  if (pointReadout) {
-    const pw = Number.isFinite(km) ? pointWeatherAtKm(km, alt) : null;
-    if (pw?.w) {
-      pointReadout.textContent = `📍 J${pw.t.day} ${formatPointWeather(pw.w, { clock: formatClock(pw.t.hour), alt })}`;
-      pointReadout.classList.remove('hidden');
-      setWeatherMapTime(pw.sd.dateISO, pw.t.hour);
-    } else if (currentTimeline && Number.isFinite(km)) {
-      const t = timeAtKm(currentWeatherState.routed.profile, currentTimeline.timeline, km);
-      pointReadout.textContent = t ? `🕑 Passage estimé J${t.day} à ${formatClock(t.hour)}` : '';
-      pointReadout.classList.toggle('hidden', !t);
-    } else {
-      pointReadout.classList.add('hidden');
-    }
-  }
   if (Number.isFinite(km)) updateTimelineHover(km);
-  setActiveWeatherDay(day);
   return baseText;
 };
 
 appHooks.onProfileHoverClear = () => {
   const weatherReadout = document.getElementById('weather-readout');
-  const pointReadout = document.getElementById('weather-point-readout');
   if (weatherReadout) {
     weatherReadout.classList.add('hidden');
     weatherReadout.textContent = '';
   }
-  if (pointReadout) {
-    pointReadout.classList.add('hidden');
-    pointReadout.textContent = '';
-  }
   updateTimelineHover(null);
-  setActiveWeatherDay(null);
 };
 
 const hoverMarker = L.circleMarker(PERTUIS_COORDS, {

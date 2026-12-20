@@ -26,7 +26,8 @@ No npm packages, Playwright, or Puppeteer binaries are installed or required. Al
 
 | F10 | Accounts & Per-User Persistence (Tier 6) | Login modal / inline form, wrong-password error, register, logout, save a catalogue loop, server-side persistence across browser profiles, isolation between users |
 | F11 | Hike Search & N-Day Hikes (Tier 6) | Search form (place, drive time, days, km/day, D+/day, description), async job progress, isochrone + result tracks on the map, 2-day result (2 stages, 1 bivouac, 2 weather cards, 2-day date preview), save result, results kept across tabs |
-| F12 | Hourly Track Weather (Tier 6) | Single combined Open-Meteo call (reference + ≤ 16 track samples, `elevation` per position), rain/snow bars, temperature curve, wind arrows, bivouac nights, DIN 33466 stage durations, exact point weather on hover, start hour / pace settings persisted |
+| F12 | Hourly Track Weather (Tier 6; daily cards removed, Tiers 1-5 assert the hourly chart, per-day `data-weather-days` and in-chart day notes) | Single combined Open-Meteo call (reference + ≤ 16 track samples, `elevation` per position), rain/snow bars, temperature curve, wind arrows, bivouac nights, DIN 33466 stage durations, exact point weather on hover, start hour / pace settings persisted |
+| F14 | Mobile Small Screen (T6-05) | 375x560 with real touch events: weather panel scrolls to its last line, side drawer scrolls to the GPX button, map keeps ≥ 40 % of the height |
 | F13 | Weather Map Layers (Tier 6) | Overlays in the layer control, timeline click → Open-Meteo forecast grid (35 cells) at that hour/date, RainViewer radar tiles |
 
 ---

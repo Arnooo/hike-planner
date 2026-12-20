@@ -678,7 +678,7 @@ def t1_1e_02_open_meteo_query_contract(srv: DualMountStaticServer) -> None:
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
         select_loop_via_ui(cdp, "digne")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         digne_urls = [u for u in om_urls if "api.open-meteo.com/v1/forecast" in u]
         assert digne_urls, f"No Open-Meteo /v1/forecast call observed: {om_urls}"
         last_url = digne_urls[-1]
@@ -689,6 +689,7 @@ def t1_1e_02_open_meteo_query_contract(srv: DualMountStaticServer) -> None:
 
 
 def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> None:
+    """Hourly chart: per-day rain/snow bars match the forecast and day separators align with the profile."""
     today_iso = today_paris_iso()
     overrides = {
         0: {"temperature_2m_min": -3.0, "temperature_2m_max": 5.0, "cloud_cover_mean": 30, "rain_sum": 0.0, "showers_sum": 0.0, "snowfall_sum": 0.0},
@@ -700,94 +701,71 @@ def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> N
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", today_iso)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
-        cdp.wait_for_js("document.querySelector('.weather-day-card[data-day=\"2\"]').textContent.includes('6.0')")
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok'")
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
         layout = cdp.eval_js(
             """
             (() => {
               const body = document.getElementById('elevation-body');
               const elev = document.getElementById('elevation-container');
               const band = document.getElementById('weather-band');
-              const cards = [1, 2, 3].map(d => {
-                const el = band.querySelector(`.weather-day-card[data-day="${d}"]`);
-                const r = el.getBoundingClientRect();
-                return { day: d, text: el.textContent, left: r.left, width: r.width };
-              });
+              const count = (cls, d) => document.querySelectorAll(`#weather-timeline-svg .${cls}[data-day="${d}"]`).length;
+              const bars = [1, 2, 3].map(d => ({ day: d, rain: count('wx-rain', d), snow: count('wx-snow', d) }));
+              const seps = [2, 3].map(d => document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`).getBoundingClientRect().left);
               const svgStrokes = Array.from(document.querySelectorAll('#elevation-svg path'))
                 .filter(p => p.getAttribute('fill') === 'none')
-                .map(p => {
-                  const r = p.getBoundingClientRect();
-                  return { left: r.left, width: r.width };
-                });
+                .map(p => p.getBoundingClientRect().left);
               return {
                 bandInBody: body.contains(band),
                 belowElev: band.getBoundingClientRect().top >= elev.getBoundingClientRect().bottom - 2,
-                cards,
-                svgStrokes
+                noDayCards: document.querySelectorAll('.weather-day-card').length === 0,
+                bars, seps, svgStrokes
               };
             })()
             """
         )
         assert layout["bandInBody"] and layout["belowElev"], f"#weather-band layout wrong: {layout}"
-        c1, c2, c3 = layout["cards"]
-        for c in (c1, c2, c3):
-            assert "°C" in c["text"] and "%" in c["text"] and "mm" in c["text"] and "cm" in c["text"], f"Missing units: {c}"
-        assert "6.0" in c2["text"] or "6,0" in c2["text"], f"Expected rain+showers=6.0 mm in J2: {c2['text']}"
-        assert "3.4" in c3["text"] or "3,4" in c3["text"], f"Expected snowfall=3.4 cm in J3: {c3['text']}"
+        assert layout["noDayCards"], "Daily weather cards must be gone (hourly weather only)"
+        b1, b2, b3 = layout["bars"]
+        assert b1["rain"] == 0 and b1["snow"] == 0, f"J1 is dry: {layout['bars']}"
+        assert b2["rain"] >= 3 and b2["snow"] == 0, f"J2 has rain (6.0 mm/day), no snow: {layout['bars']}"
+        assert b3["snow"] >= 3, f"J3 has snow (3.4 cm/day): {layout['bars']}"
         assert len(layout["svgStrokes"]) == 3
-        for card, stroke in zip(layout["cards"], layout["svgStrokes"], strict=True):
-            assert abs(card["left"] - stroke["left"]) <= 8.0, f"Card {card['day']} left {card['left']} vs SVG {stroke['left']}"
-            assert abs(card["width"] - stroke["width"]) <= 8.0, f"Card {card['day']} width {card['width']} vs SVG {stroke['width']}"
+        for day, (sep_x, stroke_x) in enumerate(zip(layout["seps"], layout["svgStrokes"][1:], strict=True), start=2):
+            assert abs(sep_x - stroke_x) <= 8.0, f"J{day} separator {sep_x} vs profile segment {stroke_x}"
 
 
 def t1_1e_04_hover_weather_readout_sync(srv: DualMountStaticServer) -> None:
+    """Hovering the profile shows the exact hourly weather at that point (time, altitude, precip type)."""
     today_iso = today_paris_iso()
     overrides = {
         0: {"temperature_2m_min": 2.0, "temperature_2m_max": 11.0, "cloud_cover_mean": 15, "rain_sum": 0.0, "showers_sum": 0.0, "snowfall_sum": 0.0},
         1: {"temperature_2m_min": -1.0, "temperature_2m_max": 6.0, "cloud_cover_mean": 82, "rain_sum": 5.5, "showers_sum": 0.0, "snowfall_sum": 0.0},
-        2: {"temperature_2m_min": -4.0, "temperature_2m_max": 3.0, "cloud_cover_mean": 95, "rain_sum": 1.2, "showers_sum": 0.0, "snowfall_sum": 4.5},
+        2: {"temperature_2m_min": -4.0, "temperature_2m_max": 3.0, "cloud_cover_mean": 95, "rain_sum": 0.0, "showers_sum": 0.0, "snowfall_sum": 4.5},
     }
     with ChromiumCDP() as cdp:
         setup_standard_mocks(cdp, today_iso, days_override=overrides)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", today_iso)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
-        cdp.wait_for_js("document.querySelector('.weather-day-card[data-day=\"2\"]').textContent.includes('82')")
-
-        baseline_classes = cdp.eval_js(
-            "[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).className)"
-        )
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok'")
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") == "0"
         for frac, day_tag, expected_snippet in [
-            (0.12, "J1", "15%"),
-            (0.50, "J2", "82%"),
-            (0.88, "J3", "4.5"),
+            (0.12, "J1", "sec"),
+            (0.50, "J2", "pluie 0,2 mm/h"),
+            (0.88, "J3", "neige 0,2 cm/h"),
         ]:
             hover_elevation_fraction(cdp, frac)
             ro = get_combined_readout(cdp)
-            assert day_tag in ro and "km" in ro and "m" in ro and "%" in ro, f"Bad readout at {frac}: {ro}"
-            assert "°C" in ro and "mm" in ro and "cm" in ro, f"Weather units missing in readout at {frac}: {ro}"
-            assert expected_snippet in ro or expected_snippet.replace(".", ",") in ro, (
-                f"Expected {expected_snippet} in readout at {frac}: {ro}"
+            assert day_tag in ro and "km" in ro and "%" in ro, f"Bad readout at {frac}: {ro}"
+            assert re.search(r"\d\d:\d\d · [\d\s ]+ m · -?\d+,\d °C", ro) and "vent" in ro, f"Exact weather missing at {frac}: {ro}"
+            assert expected_snippet in ro, f"Expected {expected_snippet!r} in readout at {frac}: {ro}"
+            assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") != "0", (
+                "Hour-by-hour chart cursor must follow the profile hover"
             )
-            active_info = cdp.eval_js(
-                """
-                [1,2,3].map(d => {
-                  const el = document.querySelector(`.weather-day-card[data-day="${d}"]`);
-                  return {
-                    day: d,
-                    cls: el.className,
-                    activeAttr: el.dataset.active || el.getAttribute('aria-current') || ''
-                  };
-                })
-                """
-            )
-            day_idx = int(day_tag[1]) - 1
-            changed = (
-                active_info[day_idx]["activeAttr"] == "true"
-                or active_info[day_idx]["cls"] != baseline_classes[day_idx]
-            )
-            assert changed, f"Active day card {day_tag} did not highlight on hover: {active_info}"
+        leave_elevation(cdp)
+        assert cdp.eval_js("document.getElementById('wx-hover-line').getAttribute('opacity')") == "0"
 
 
 def t1_1e_05_live_open_meteo_smoke(srv: DualMountStaticServer) -> None:
@@ -797,18 +775,19 @@ def t1_1e_05_live_open_meteo_smoke(srv: DualMountStaticServer) -> None:
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& document.querySelectorAll('#weather-band .weather-day-card').length === 3 "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')",
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3 "
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')",
             timeout=15.0,
         )
         om_responses = [r for r in cdp.responses if "api.open-meteo.com/v1/forecast" in r["url"]]
         assert om_responses, "No live Open-Meteo response recorded"
         assert om_responses[-1]["status"] == 200, f"Open-Meteo returned {om_responses[-1]}"
-        cards = cdp.eval_js(
-            "[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent)"
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length >= 1")
+        chart = cdp.eval_js(
+            "({ temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length,"
+            " winds: document.querySelectorAll('#weather-timeline-svg .wx-wind').length })"
         )
-        for idx, text in enumerate(cards, start=1):
-            assert "°C" in text and "%" in text and "mm" in text and "cm" in text, f"Live card J{idx} incomplete: {text}"
+        assert chart["temps"] >= 1 and chart["winds"] >= 5, f"Live hourly chart incomplete: {chart}"
         status_txt = cdp.eval_js("document.getElementById('weather-status')?.textContent || ''")
         assert "erreur" not in status_txt.lower() and "impossible" not in status_txt.lower(), f"Unexpected status: {status_txt}"
         assert_no_js_errors(cdp)
@@ -824,7 +803,7 @@ def t1_1e_06_date_updates_stage_cards_and_weather(srv: DualMountStaticServer) ->
         d2 = add_days_iso(today_iso, 3)
         d3 = add_days_iso(today_iso, 4)
         set_date_input(cdp, "#start-date-input", d1)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         combined = cdp.eval_js(
             "document.getElementById('sidebar-content').textContent + ' ' + document.getElementById('weather-band').textContent"
         )
@@ -1090,7 +1069,7 @@ def t2_2c_05_window_resize_proportional_rescale(srv: DualMountStaticServer) -> N
         setup_standard_mocks(cdp, today_paris_iso())
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         w_1440 = cdp.eval_js("document.getElementById('elevation-container').getBoundingClientRect().width")
         cdp.set_viewport(1024, 768)
         cdp.eval_js("window.dispatchEvent(new Event('resize'))")
@@ -1100,13 +1079,16 @@ def t2_2c_05_window_resize_proportional_rescale(srv: DualMountStaticServer) -> N
         alignment = cdp.eval_js(
             """
             (() => {
-              const cards = [1,2,3].map(d => document.querySelector(`.weather-day-card[data-day="${d}"]`).getBoundingClientRect());
+              // hour-by-hour chart day separators must sit on the profile's day boundaries
               const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return cards.map((c, i) => Math.abs(c.width - paths[i].width));
+              return [2, 3].map(d => {
+                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
+                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
+              });
             })()
             """
         )
-        assert all(diff <= 8.0 for diff in alignment), f"Weather cards misaligned after resize: {alignment}"
+        assert all(diff <= 8.0 for diff in alignment), f"Hourly chart misaligned after resize: {alignment}"
         cdp.set_viewport(1440, 900)
         cdp.eval_js("window.dispatchEvent(new Event('resize'))")
         cdp.pump_events(0.2)
@@ -1138,10 +1120,9 @@ def t2_2d_02_lower_boundary_today(srv: DualMountStaticServer) -> None:
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", today_iso)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
-        cards = cdp.eval_js("[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent)")
-        for idx, t in enumerate(cards, start=1):
-            assert "°C" in t and "%" in t and "mm" in t and "cm" in t, f"J{idx} missing weather at today: {t}"
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:ok'")
+        assert cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length") == 3, "hourly temperatures for J1-J3"
 
 
 def t2_2d_03_upper_valid_boundary_plus_13(srv: DualMountStaticServer) -> None:
@@ -1151,10 +1132,9 @@ def t2_2d_03_upper_valid_boundary_plus_13(srv: DualMountStaticServer) -> None:
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 13))
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
-        cards = cdp.eval_js("[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent)")
-        for idx, t in enumerate(cards, start=1):
-            assert "°C" in t and "%" in t and "mm" in t and "cm" in t, f"J{idx} missing weather at +13: {t}"
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:ok'")
+        assert cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length") == 3, "hourly temperatures for J1-J3"
         bad_400 = [r for r in cdp.responses if "open-meteo.com" in r["url"] and r["status"] >= 400]
         assert not bad_400, f"Unexpected Open-Meteo 4xx/5xx: {bad_400}"
 
@@ -1166,12 +1146,12 @@ def t2_2d_04_partial_horizon_plus_14(srv: DualMountStaticServer) -> None:
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 14))
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
-        cards = cdp.eval_js("[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent)")
-        assert "°C" in cards[0] and "°C" in cards[1], f"J1/J2 should show weather: {cards}"
-        assert "°C" not in cards[2], f"J3 (today+16) should be out-of-range, got: {cards[2]}"
-        j3_lower = cards[2].lower()
-        assert any(k in j3_lower for k in ("hors", "16", "indisponible", "limite", "fenêtre")), f"Missing J3 notice: {cards[2]}"
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
+        cdp.wait_for_js("document.getElementById('weather-band').dataset.weatherDays === '1:ok 2:ok 3:out'")
+        temps_days = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .wx-temp')].map(p => p.dataset.day)")
+        assert temps_days == ["1", "2"], f"J1/J2 should show hourly weather: {temps_days}"
+        note = cdp.eval_js("document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"3\"]')?.textContent || ''")
+        assert "Hors fenêtre" in note, f"J3 (today+16) needs an out-of-range note in the chart: {note!r}"
 
 
 def t2_2d_05_beyond_horizon_plus_16_and_30(srv: DualMountStaticServer) -> None:
@@ -1266,7 +1246,7 @@ def t2_2e_03_open_meteo_request_count_caching(srv: DualMountStaticServer) -> Non
         setup_standard_mocks(cdp, today_iso, open_meteo_urls=om_urls)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         seen_texts: set[str] = set()
         for offset in (0, 2, 5, 8):
             set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, offset))
@@ -1309,7 +1289,7 @@ def t2_2e_04_stale_async_open_meteo_race_guard(srv: DualMountStaticServer) -> No
         )
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         set_date_input(cdp, "#start-date-input", today_iso)
         select_loop_via_ui(cdp, "digne")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Digne')")
@@ -1317,8 +1297,15 @@ def t2_2e_04_stale_async_open_meteo_race_guard(srv: DualMountStaticServer) -> No
         cdp.eval_js("selectView('lure')")
         wait_lure_ready(cdp)
         cdp.pump_events(1.1)
-        j1_text = cdp.eval_js("document.querySelector('.weather-day-card[data-day=\"1\"]').textContent")
-        assert "11%" in j1_text and "12.3" not in j1_text, f"Stale digne weather overwrote lure: {j1_text}"
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp[data-day=\"1\"]').length === 1")
+        j1 = cdp.eval_js(
+            "({ precip: document.querySelectorAll('#weather-timeline-svg .wx-rain[data-day=\"1\"], #weather-timeline-svg .wx-snow[data-day=\"1\"]').length,"
+            " title: document.getElementById('sidebar-content').textContent.includes('Montagne de Lure') })"
+        )
+        hover_elevation_fraction(cdp, 0.12)
+        ro = get_combined_readout(cdp)
+        assert j1["title"] and j1["precip"] == 0, f"Stale digne weather (rain/snow) overwrote lure J1: {j1}"
+        assert "sec" in ro and re.search(r" \d+,\d °C", ro), f"Lure J1 should be dry and above 0 °C: {ro}"
         assert_no_js_errors(cdp)
 
 
@@ -1328,7 +1315,7 @@ def t2_2e_05_global_view_clears_weather_band(srv: DualMountStaticServer) -> None
         setup_standard_mocks(cdp, today_iso)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         cdp.eval_js("document.getElementById('btn-view-all').click()")
         cdp.wait_for_js("document.querySelectorAll('#sidebar-content [data-action=\"select-view\"]').length === 6")
         state = cdp.eval_js(
@@ -1378,7 +1365,7 @@ def t3_02_partial_horizon_x_svg_hover(srv: DualMountStaticServer) -> None:
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 14))
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         hover_elevation_fraction(cdp, 0.12)
         ro1 = get_combined_readout(cdp)
         hover_elevation_fraction(cdp, 0.50)
@@ -1419,7 +1406,7 @@ def t3_04_collapse_x_weather_alignment_x_resize(srv: DualMountStaticServer) -> N
         setup_standard_mocks(cdp, today_paris_iso())
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         cdp.eval_js("document.getElementById('toggle-elev-btn').click()")
         cdp.pump_events(0.15)
         assert cdp.eval_js("document.getElementById('elevation-body').classList.contains('hidden')")
@@ -1432,9 +1419,12 @@ def t3_04_collapse_x_weather_alignment_x_resize(srv: DualMountStaticServer) -> N
         alignment = cdp.eval_js(
             """
             (() => {
-              const cards = [1,2,3].map(d => document.querySelector(`.weather-day-card[data-day="${d}"]`).getBoundingClientRect());
+              // hour-by-hour chart day separators must sit on the profile's day boundaries
               const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return cards.map((c, i) => Math.abs(c.width - paths[i].width));
+              return [2, 3].map(d => {
+                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
+                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
+              });
             })()
             """
         )
@@ -1449,10 +1439,10 @@ def t3_05_route_and_weather_cache_roundtrip_multi_loop(srv: DualMountStaticServe
         setup_standard_mocks(cdp, today_iso, open_meteo_urls=om_urls, brouter_urls=brouter_urls)
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         select_loop_via_ui(cdp, "mourre_negre")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         assert len(om_urls) == 2 and len(brouter_urls) == 3
 
         cdp.eval_js("document.getElementById('btn-view-all').click()")
@@ -1504,7 +1494,7 @@ def t3_06_scan25_fallback_x_ign_key_override_x_weather(srv: DualMountStaticServe
         cdp.navigate(srv.base_url_root)
         wait_lure_ready(cdp)
         cdp.wait_for_js("document.getElementById('layer-name-text').textContent.includes('secours auto')")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         fail_tiles = False
         cdp.eval_js("document.getElementById('open-ign-modal-btn').click()")
         cdp.eval_js(
@@ -1512,7 +1502,7 @@ def t3_06_scan25_fallback_x_ign_key_override_x_weather(srv: DualMountStaticServe
         )
         cdp.pump_events(0.25)
         assert "SCAN 25" in cdp.eval_js("document.getElementById('layer-name-text').textContent")
-        assert cdp.eval_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        assert cdp.eval_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         assert cdp.eval_js("document.querySelectorAll('#elevation-svg path').length >= 6")
 
 
@@ -1527,8 +1517,8 @@ def t4_01_desktop_subpath_live_open_meteo_journey(srv: DualMountStaticServer) ->
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& document.querySelectorAll('#weather-band .weather-day-card').length === 3 "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')",
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3 "
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')",
             timeout=15.0,
         )
         for frac, day in ((0.12, "J1"), (0.50, "J2"), (0.88, "J3")):
@@ -1554,13 +1544,13 @@ def t4_02_desktop_multi_loop_date_shift_cache(srv: DualMountStaticServer) -> Non
         cdp.wait_for_js("document.querySelectorAll('#sidebar-content [data-action=\"select-view\"]').length === 6")
         select_loop_via_ui(cdp, "mourre_negre")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         shift = add_days_iso(today_iso, 3)
         set_date_input(cdp, "#start-date-input", shift)
         cdp.pump_events(0.15)
         select_loop_via_ui(cdp, "digne")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Digne')")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         assert cdp.eval_js("document.getElementById('start-date-input').value") == shift
         assert len(om_urls) == 3, f"Expected 1 Open-Meteo call per visited loop (lure, mourre_negre, digne), got {len(om_urls)}"
         assert_no_js_errors(cdp)
@@ -1575,11 +1565,11 @@ def t4_03_desktop_horizon_planning_boundaries(srv: DualMountStaticServer) -> Non
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 14))
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& document.querySelectorAll('#weather-band .weather-day-card').length === 3 "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3 "
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
-        cards_partial = cdp.eval_js("[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent)")
-        assert "°C" in cards_partial[0] and "°C" not in cards_partial[2]
+        assert cdp.eval_js("document.getElementById('weather-band').dataset.weatherDays") == "1:ok 2:ok 3:out"
+        assert cdp.eval_js("Boolean(document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"3\"]'))")
 
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 20))
         cdp.pump_events(0.15)
@@ -1588,8 +1578,8 @@ def t4_03_desktop_horizon_planning_boundaries(srv: DualMountStaticServer) -> Non
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '') "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"3\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok') "
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('3:ok')"
         )
         hover_elevation_fraction(cdp, 0.5)
         assert "°C" in get_combined_readout(cdp)
@@ -1645,7 +1635,7 @@ def t4_05_mobile_field_hiker_touch_journey(srv: DualMountStaticServer) -> None:
         set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
         select_loop_via_ui(cdp, "maures")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Massif des Maures')")
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 3")
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 3")
         assert cdp.eval_js("document.getElementById('sidebar').classList.contains('-translate-x-full')")
         overflow = cdp.eval_js("document.documentElement.scrollWidth <= window.innerWidth")
         assert overflow, "Mobile horizontal overflow detected"
@@ -1710,7 +1700,7 @@ def t5_01_open_meteo_500_and_200_error_retry_recovery(srv: DualMountStaticServer
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
             "&& document.getElementById('weather-status').classList.contains('hidden') "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         assert len(om_calls) == 2, f"Expected 2 Open-Meteo calls after retry, got {len(om_calls)}"
 
@@ -1731,7 +1721,7 @@ def t5_01_open_meteo_500_and_200_error_retry_recovery(srv: DualMountStaticServer
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
             "&& document.getElementById('weather-status').classList.contains('hidden') "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"3\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('3:ok')"
         )
         assert len(om_calls) == 4, f"Expected 4 Open-Meteo calls total, got {len(om_calls)}"
         assert_no_js_errors(cdp)
@@ -1745,7 +1735,7 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
 
         # Clear #start-date-input to ""
@@ -1757,11 +1747,8 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         preview = cdp.eval_js("document.getElementById('date-range-preview').textContent")
         assert "Date invalide" in preview, f"Expected Date invalide in preview: {preview}"
 
-        cards = cdp.eval_js("[1,2,3].map(d => document.querySelector(`.weather-day-card[data-day=\"${d}\"]`).textContent.trim())")
-        for idx, card_txt in enumerate(cards, start=1):
-            assert f"J{idx}" in card_txt and "Date invalide" in card_txt, f"Bad invalid card J{idx}: {card_txt}"
-            assert card_txt.count(f"J{idx}") == 1, f"Duplicate J{idx} label in invalid card: {card_txt}"
-            assert "Hors fenêtre" not in card_txt, f"Wrong label in invalid card J{idx}: {card_txt}"
+        notes = cdp.eval_js("[...document.querySelectorAll('#weather-timeline-svg .wx-day-note')].map(n => n.textContent)")
+        assert notes == ["J1 · Date invalide", "J2 · Date invalide", "J3 · Date invalide"], f"Bad invalid-date notes: {notes}"
 
         hover_elevation_fraction(cdp, 0.5)
         w_ro = cdp.eval_js("document.getElementById('weather-readout').textContent")
@@ -1772,18 +1759,19 @@ def t5_02_cleared_invalid_start_date_hover_switch_recovery(srv: DualMountStaticS
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
         cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherLoading === 'false'")
         assert cdp.eval_js("document.getElementById('start-date-input').value") == ""
-        assert "Date invalide" in cdp.eval_js("document.querySelector('.weather-day-card[data-day=\"1\"]').textContent")
+        cdp.wait_for_js("(document.querySelector('#weather-timeline-svg .wx-day-note[data-day=\"1\"]')?.textContent || '').includes('Date invalide')")
 
         # Restore valid date and verify full recovery
         set_date_input(cdp, "#start-date-input", today_iso)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
             "&& document.getElementById('weather-status').classList.contains('hidden') "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         hover_elevation_fraction(cdp, 0.5)
         ro = get_combined_readout(cdp)
-        assert "°C" in ro and "%" in ro and "mm" in ro and "cm" in ro, f"Weather hover did not recover: {ro}"
+        assert "°C" in ro and "vent" in ro and "Date invalide" not in ro, f"Weather hover did not recover: {ro}"
+        assert not cdp.eval_js("document.querySelectorAll('#weather-timeline-svg .wx-day-note').length")
         assert_no_js_errors(cdp)
 
 
@@ -1797,13 +1785,13 @@ def t5_03_corrupted_session_storage_cache_recovery(srv: DualMountStaticServer) -
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         select_loop_via_ui(cdp, "mourre_negre")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
 
         # Phase 1: Malformed JSON in both meteo_om_v1_* and rando_ign_v3_mourre_negre
@@ -1826,13 +1814,13 @@ def t5_03_corrupted_session_storage_cache_recovery(srv: DualMountStaticServer) -
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         select_loop_via_ui(cdp, "mourre_negre")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         assert len(om_urls) > om_before_reload, "Expected Open-Meteo refetch after malformed sessionStorage"
         assert len(brouter_urls) > br_before_reload, "Expected BRouter refetch after malformed sessionStorage"
@@ -1872,13 +1860,13 @@ def t5_03_corrupted_session_storage_cache_recovery(srv: DualMountStaticServer) -
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         select_loop_via_ui(cdp, "mourre_negre")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Mourre Nègre')")
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
         assert len(om_urls) > om_before_schema, "Expected Open-Meteo refetch after schema-invalid sessionStorage"
         assert len(brouter_urls) > br_before_schema, "Expected BRouter refetch after schema-invalid sessionStorage"
@@ -1919,10 +1907,8 @@ def t5_04_collapsed_panel_asymmetric_loop_weather_cols(srv: DualMountStaticServe
         wait_lure_ready(cdp)
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')"
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')"
         )
-        cols_lure = cdp.eval_js("document.getElementById('weather-cards-grid').style.getPropertyValue('--weather-cols')")
-        assert cols_lure, "Missing --weather-cols on lure"
 
         # Collapse elevation panel BEFORE switching to asymmetric digne loop
         cdp.eval_js("document.getElementById('toggle-elev-btn').click()")
@@ -1933,14 +1919,8 @@ def t5_04_collapsed_panel_asymmetric_loop_weather_cols(srv: DualMountStaticServe
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Digne')")
         cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherLoading === 'false'")
 
-        cols_digne_collapsed = cdp.eval_js("document.getElementById('weather-cards-grid').style.getPropertyValue('--weather-cols')")
-        assert cols_digne_collapsed and cols_digne_collapsed != cols_lure, (
-            f"Stale lure --weather-cols reused while collapsed: {cols_digne_collapsed}"
-        )
-        pcts = [float(x) for x in re.findall(r"minmax\(0,\s*([\d.]+)%\)", cols_digne_collapsed)]
-        assert len(pcts) == 3 and pcts[0] < 10.0 and pcts[1] > 80.0 and pcts[2] < 10.0, (
-            f"Collapsed --weather-cols did not reflect ~1/20/1 km spans: {cols_digne_collapsed}"
-        )
+        # Weather keeps loading while the panel is collapsed (chart drawn on expand)
+        assert cdp.eval_js("document.getElementById('weather-band').dataset.weatherDays") == "1:ok 2:ok 3:ok"
 
         # Expand panel and confirm alignment with rendered SVG
         cdp.eval_js("document.getElementById('toggle-elev-btn').click()")
@@ -1949,13 +1929,16 @@ def t5_04_collapsed_panel_asymmetric_loop_weather_cols(srv: DualMountStaticServe
         alignment = cdp.eval_js(
             """
             (() => {
-              const cards = [1,2,3].map(d => document.querySelector(`.weather-day-card[data-day="${d}"]`).getBoundingClientRect());
+              // hour-by-hour chart day separators must sit on the profile's day boundaries
               const paths = Array.from(document.querySelectorAll('#elevation-svg path')).filter(p => p.getAttribute('fill') === 'none').map(p => p.getBoundingClientRect());
-              return cards.map((c, i) => Math.abs(c.width - paths[i].width));
+              return [2, 3].map(d => {
+                const sep = document.querySelector(`#weather-timeline-svg .wx-daysep[data-day="${d}"]`);
+                return sep ? Math.abs(sep.getBoundingClientRect().left - paths[d - 1].left) : 999;
+              });
             })()
             """
         )
-        assert all(diff <= 8.0 for diff in alignment), f"Weather cards misaligned with asymmetric SVG after expand: {alignment}"
+        assert all(diff <= 8.0 for diff in alignment), f"Hourly chart misaligned with asymmetric SVG after expand: {alignment}"
         assert_no_js_errors(cdp)
 
 
@@ -2004,14 +1987,15 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
             """
             (() => ({
               attr: document.getElementById('weather-band')?.dataset.weatherLoading,
-              card1: document.querySelector('.weather-day-card[data-day="1"]')?.textContent || '',
+              temps: document.querySelectorAll('#weather-timeline-svg .wx-temp').length,
+              note1: document.querySelector('#weather-timeline-svg .wx-day-note[data-day="1"]')?.textContent || '',
               ro: document.getElementById('weather-readout')?.textContent || ''
             }))()
             """
         )
         assert loading_state["attr"] == "true", f"Expected loading=true: {loading_state}"
-        assert "°C" not in loading_state["card1"] and "%" not in loading_state["card1"], (
-            f"Loading skeleton should be unit-free: {loading_state['card1']}"
+        assert loading_state["temps"] == 0 and "Chargement" in loading_state["note1"], (
+            f"Loading chart should show no values, only a loading note: {loading_state}"
         )
         assert "Chargement météo" in loading_state["ro"], f"Expected loading hover readout: {loading_state['ro']}"
 
@@ -2021,17 +2005,18 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
             set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, offset))
         cdp.wait_for_js(
             "document.getElementById('weather-band')?.dataset.weatherLoading === 'false' "
-            "&& /\\d.*°C/.test(document.querySelector('.weather-day-card[data-day=\"1\"]')?.textContent || '')",
+            "&& (document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').includes('1:ok')",
             timeout=10.0,
         )
         assert len(digne_om_urls) == 1, f"Expected weatherInFlight deduplication to 1 call, got {len(digne_om_urls)}: {digne_om_urls}"
-        ddmm_target = f"{target_shift[8:10]}/{target_shift[5:7]}"
-        assert ddmm_target in cdp.eval_js("document.querySelector('.weather-day-card[data-day=\"1\"]').textContent")
-        # Active hover readout must auto-refresh with loaded forecast without moving the pointer again
-        refreshed_ro = cdp.eval_js("document.getElementById('weather-readout').textContent")
-        assert "°C" in refreshed_ro and "%" in refreshed_ro and "mm" in refreshed_ro and "cm" in refreshed_ro, (
-            f"Hover readout did not auto-refresh after load: {refreshed_ro}"
+        target_label = cdp.eval_js(
+            "new Intl.DateTimeFormat('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })"
+            f".format(new Date('{target_shift}T00:00:00Z'))"
         )
+        # Active hover readout must auto-refresh with the loaded forecast of the last date, without moving the pointer
+        refreshed_ro = cdp.eval_js("document.getElementById('weather-readout').textContent")
+        assert f"J1 {target_label}" in refreshed_ro, f"Readout should follow the last date ({target_label}): {refreshed_ro}"
+        assert "°C" in refreshed_ro and "vent" in refreshed_ro, f"Hover readout did not auto-refresh after load: {refreshed_ro}"
         leave_elevation(cdp)
 
         # #ign-modal-close-x closes modal
@@ -2195,7 +2180,7 @@ def t6_02_search_flow_n_day_result_and_save(srv: DualMountStaticServer) -> None:
         assert n_paths >= 3, f"isochrone + result track expected on the map, got {n_paths} paths"
         cdp.eval_js("document.querySelector('.search-result-card').click()")
         cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Pourquoi cette proposition')", timeout=15)
-        cdp.wait_for_js("document.querySelectorAll('#weather-band .weather-day-card').length === 2", timeout=15)
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 2", timeout=15)
         detail = cdp.eval_js(
             """(() => ({
               stages: document.querySelectorAll('#sidebar-content [data-action="zoom-stage"]').length,
@@ -2243,8 +2228,8 @@ def t6_03_hourly_track_weather_timeline_and_exact_hover(srv: DualMountStaticServ
         assert all(re.match(r"^\d+h\d\d \(08:00 → \d\d:\d\d\)$", d) for d in chart["durations"]), chart
         # exact weather on hover: time of passage, altitude, temperature, wind
         hover_elevation_fraction(cdp, 0.5)
-        pt = cdp.eval_js("document.getElementById('weather-point-readout').textContent")
-        assert re.search(r"J2 \d\d:\d\d · [\d\s ]+ m · -?\d+,\d °C", pt) and "vent" in pt, pt
+        pt = cdp.eval_js("document.getElementById('weather-readout').textContent")
+        assert re.search(r"J2 [^·]+ · \d\d:\d\d · [\d\s ]+ m · -?\d+,\d °C", pt) and "vent" in pt, pt
         # starting later shifts every passage time; pace changes durations
         before = cdp.eval_js("document.querySelector('[data-stage-duration-day=\"1\"]').textContent")
         cdp.eval_js(
@@ -2337,6 +2322,57 @@ def t6_04_weather_map_layers(srv: DualMountStaticServer) -> None:
         assert_no_js_errors(cdp)
 
 
+def _touch_swipe_up(cdp: ChromiumCDP, x: float, y0: float, dist: float) -> None:
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y0}]})
+    for i in range(1, 16):
+        cdp.call("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y0 - dist * i / 15}]})
+        time.sleep(0.015)
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    cdp.pump_events(0.6)
+
+
+def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> None:
+    """Small phone (375x560): the weather panel and the side drawer scroll down to their last element."""
+    today_iso = today_paris_iso()
+    with ChromiumCDP(viewport_width=375, viewport_height=560, mobile=True) as cdp:
+        cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.wait_for_js("document.querySelectorAll('#weather-timeline-svg .wx-temp').length === 3")
+        geo = cdp.eval_js(
+            """(() => { const p = document.getElementById('elevation-panel').getBoundingClientRect();
+              const m = document.getElementById('map').getBoundingClientRect();
+              return { panelBottom: p.bottom, panelH: p.height, mapH: m.height, vh: innerHeight,
+                       scrollW: document.documentElement.scrollWidth }; })()"""
+        )
+        assert geo["panelBottom"] <= geo["vh"] + 1 and geo["panelH"] <= geo["vh"] * 0.6, f"Panel overflows the screen: {geo}"
+        assert geo["mapH"] >= geo["vh"] * 0.4 and geo["scrollW"] <= 375, f"Map too small or horizontal overflow: {geo}"
+        # weather panel: swipe up until the last line (map time label) is on screen
+        for _ in range(3):
+            _touch_swipe_up(cdp, 330, geo["vh"] - 40, 220)
+        body = cdp.eval_js(
+            """(() => { const b = document.getElementById('elevation-body');
+              const last = document.getElementById('weather-map-time').getBoundingClientRect();
+              return { top: b.scrollTop, max: b.scrollHeight - b.clientHeight, lastBottom: last.bottom }; })()"""
+        )
+        assert body["max"] > 0 and body["top"] >= body["max"] - 2, f"Weather panel did not scroll to the end: {body}"
+        assert body["lastBottom"] <= geo["vh"] + 1, f"Last weather line still below the screen: {body}"
+        # side drawer: the whole drawer scrolls down to the GPX download button
+        cdp.eval_js("document.getElementById('mobile-menu-btn').click()")
+        cdp.pump_events(0.5)
+        for _ in range(8):
+            _touch_swipe_up(cdp, 150, geo["vh"] - 60, 380)
+        drawer = cdp.eval_js(
+            """(() => { const d = document.getElementById('sidebar');
+              const g = document.getElementById('download-gpx-btn').getBoundingClientRect();
+              return { top: d.scrollTop, max: d.scrollHeight - d.clientHeight, gpxBottom: g.bottom }; })()"""
+        )
+        assert drawer["top"] >= drawer["max"] - 2, f"Drawer did not scroll to the end: {drawer}"
+        assert drawer["gpxBottom"] <= geo["vh"] + 1, f"GPX button not reachable on mobile: {drawer}"
+        assert_no_js_errors(cdp)
+
+
 TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     # Tier 1 (26)
     (1, "T1-1A-01", t1_1a_01_dist_relative_paths),
@@ -2415,6 +2451,7 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (6, "T6-02", t6_02_search_flow_n_day_result_and_save),
     (6, "T6-03", t6_03_hourly_track_weather_timeline_and_exact_hover),
     (6, "T6-04", t6_04_weather_map_layers),
+    (6, "T6-05", t6_05_mobile_small_screen_scrolls_to_bottom),
 ]
 
 

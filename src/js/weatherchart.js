@@ -53,7 +53,7 @@ export function chartScales(buckets, plotTop, plotBottom) {
  * Construit le contenu SVG. `xScale(km)` est celle du profil altimétrique (mêmes marges).
  * @returns {string} innerHTML du <svg>
  */
-export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], width, height, xScale, padLeft, padRight }) {
+export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], dayNotes = {}, width, height, xScale, padLeft, padRight }) {
   if (!buckets?.length || !width || !height) return '';
   const { windRow, hourRow, gap } = CHART_LAYOUT;
   const plotTop = windRow + gap;
@@ -75,10 +75,19 @@ export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], width
     `<text x="${width - padRight + 2}" y="${(plotBottom).toFixed(1)}" font-size="8" fill="${RAIN_COLOR}">0</text>`
   );
 
-  // day separators
-  for (const d of days.slice(1)) {
-    const x = xScale(d.startKm).toFixed(1);
-    parts.push(`<line x1="${x}" x2="${x}" y1="0" y2="${height}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3"/>`);
+  // day separators + labels, and a note on days without forecast (past, beyond 16 days…)
+  for (const d of days) {
+    const x0 = xScale(d.startKm);
+    const x1 = xScale(d.endKm);
+    if (d !== days[0]) {
+      parts.push(`<line class="wx-daysep" data-day="${d.day}" x1="${x0.toFixed(1)}" x2="${x0.toFixed(1)}" y1="0" y2="${height}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3"/>`);
+    }
+    const hasWeather = buckets.some(b => b.day === d.day && b.weather);
+    if (!hasWeather && dayNotes[d.day]) {
+      const mid = ((x0 + x1) / 2).toFixed(1);
+      const yMid = ((plotTop + plotBottom) / 2).toFixed(1);
+      parts.push(`<text class="wx-day-note" data-day="${d.day}" x="${mid}" y="${yMid}" text-anchor="middle" font-size="10" font-weight="600" fill="#b45309">J${d.day} · ${esc(dayNotes[d.day])}</text>`);
+    }
   }
 
   // precipitation bars
@@ -92,11 +101,11 @@ export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], width
     const snow = Math.max(0, w.snowCm || 0);
     const yRain = s.yPrecip(rain);
     if (rain > 0.01) {
-      parts.push(`<rect class="wx-rain" x="${(x0 + 0.5).toFixed(1)}" y="${yRain.toFixed(1)}" width="${bw.toFixed(1)}" height="${(plotBottom - yRain).toFixed(1)}" fill="${RAIN_COLOR}" opacity="0.55"><title>Pluie ${rain.toFixed(1)} mm</title></rect>`);
+      parts.push(`<rect class="wx-rain" data-day="${b.day}" x="${(x0 + 0.5).toFixed(1)}" y="${yRain.toFixed(1)}" width="${bw.toFixed(1)}" height="${(plotBottom - yRain).toFixed(1)}" fill="${RAIN_COLOR}" opacity="0.55"><title>Pluie ${rain.toFixed(1)} mm</title></rect>`);
     }
     if (snow > 0.01) {
       const ySnow = s.yPrecip(rain + snow);
-      parts.push(`<rect class="wx-snow" x="${(x0 + 0.5).toFixed(1)}" y="${ySnow.toFixed(1)}" width="${bw.toFixed(1)}" height="${(yRain - ySnow).toFixed(1)}" fill="${SNOW_COLOR}" opacity="0.6"><title>Neige ${snow.toFixed(1)} cm</title></rect>`);
+      parts.push(`<rect class="wx-snow" data-day="${b.day}" x="${(x0 + 0.5).toFixed(1)}" y="${ySnow.toFixed(1)}" width="${bw.toFixed(1)}" height="${(yRain - ySnow).toFixed(1)}" fill="${SNOW_COLOR}" opacity="0.6"><title>Neige ${snow.toFixed(1)} cm</title></rect>`);
     }
   }
 
@@ -106,7 +115,7 @@ export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], width
       .filter(b => b.day === d.day && Number.isFinite(b.weather?.tempC))
       .map(b => `${xScale(b.kmMid).toFixed(1)},${s.yTemp(b.weather.tempC).toFixed(1)}`);
     if (pts.length >= 2) {
-      parts.push(`<polyline class="wx-temp" points="${pts.join(' ')}" fill="none" stroke="${TEMP_COLOR}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`);
+      parts.push(`<polyline class="wx-temp" data-day="${d.day}" points="${pts.join(' ')}" fill="none" stroke="${TEMP_COLOR}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`);
     }
     for (const b of buckets.filter(bb => bb.day === d.day && Number.isFinite(bb.weather?.tempC))) {
       parts.push(`<circle cx="${xScale(b.kmMid).toFixed(1)}" cy="${s.yTemp(b.weather.tempC).toFixed(1)}" r="1.8" fill="${TEMP_COLOR}"/>`);
@@ -123,7 +132,7 @@ export function buildWeatherTimelineSvg({ buckets, nights = [], days = [], width
       const color = windColor(w.gustKmh ?? w.windKmh);
       const rot = (w.windDirDeg + 180) % 360; // arrow points where the wind blows to
       parts.push(
-        `<g class="wx-wind" transform="translate(${x.toFixed(1)},8) rotate(${rot.toFixed(0)})"><path d="M0,-6 L3.5,3 L0,1 L-3.5,3 Z" fill="${color}"/><title>Vent ${windDirLabel(w.windDirDeg)} ${Math.round(w.windKmh)} km/h${Number.isFinite(w.gustKmh) ? ` (rafales ${Math.round(w.gustKmh)})` : ''}</title></g>`
+        `<g class="wx-wind" data-day="${b.day}" transform="translate(${x.toFixed(1)},8) rotate(${rot.toFixed(0)})"><path d="M0,-6 L3.5,3 L0,1 L-3.5,3 Z" fill="${color}"/><title>Vent ${windDirLabel(w.windDirDeg)} ${Math.round(w.windKmh)} km/h${Number.isFinite(w.gustKmh) ? ` (rafales ${Math.round(w.gustKmh)})` : ''}</title></g>`
       );
       if (x - lastWindLabelX >= 16) {
         parts.push(`<text x="${x.toFixed(1)}" y="${windRow - 1}" text-anchor="middle" font-size="8" fill="${color}">${Math.round(w.windKmh)}</text>`);
