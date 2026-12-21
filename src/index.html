@@ -2,8 +2,22 @@
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>7 Boucles Rando 3 Jours & Bivouac (Autour de Pertuis)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Hike Planner — randonnées itinérantes, bivouac & météo</title>
+
+  <!-- Hauteur réellement visible (barres du navigateur mobile exclues) -> --app-h -->
+  <script>
+    (function () {
+      function setAppHeight() {
+        var h = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+        document.documentElement.style.setProperty('--app-h', Math.round(h) + 'px');
+      }
+      setAppHeight();
+      window.addEventListener('resize', setAppHeight);
+      window.addEventListener('orientationchange', setAppHeight);
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', setAppHeight);
+    })();
+  </script>
 
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
@@ -54,28 +68,73 @@
     .animate-spin-fast {
       animation: spin 0.75s linear infinite;
     }
-    #weather-cards-grid {
-      box-sizing: border-box;
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 0.375rem;
-      width: 100%;
+    .wx-grid-icon { background: transparent; border: 0; }
+    .wx-grid-cell {
+      width: 46px; text-align: center; font: 600 10px/1.15 Inter, sans-serif; color: #0f172a;
+      background: rgba(255, 255, 255, 0.78); border: 1px solid rgba(15, 23, 42, 0.15);
+      border-radius: 8px; padding: 2px 0; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.2);
     }
-    .weather-day-card {
-      box-sizing: border-box;
-      min-width: 0;
+    .wx-grid-temp { font-size: 12px; font-weight: 700; }
+    .wx-grid-wind { color: #334155; }
+    .wx-grid-precip { color: #1d4ed8; }
+    #weather-timeline-container svg text { font-family: Inter, sans-serif; }
+    /* Hauteur de l'app = hauteur réellement visible (--app-h, mesurée en JS) : sur mobile,
+       100vh inclut la zone masquée par les barres du navigateur et cachait le bas. */
+    #expand-panel-btn { display: none; }
+    /* Mode édition du tracé : cibles tactiles larges, pas de défilement de page sous le doigt. */
+    #edit-toolbar { bottom: calc(0.75rem + env(safe-area-inset-bottom)); max-width: calc(100% - 1rem); }
+    .edit-tool-btn { min-width: 44px; height: 40px; padding: 0 0.75rem; border-radius: 0.75rem; border: 1px solid #cbd5e1;
+      background: #fff; color: #1e293b; font-size: 15px; font-weight: 700; white-space: nowrap; touch-action: manipulation; }
+    .edit-tool-btn:disabled { opacity: 0.35; }
+    .edit-tool-primary { background: #059669; border-color: #047857; color: #fff; font-size: 13px; }
+    body.editing-track #recenter-map-btn { display: none; }
+    body.editing-track #map { touch-action: none; }
+    .edit-cp { background: transparent; border: 0; display: flex; align-items: center; justify-content: center; touch-action: none; }
+    .edit-cp-dot { display: flex; align-items: center; justify-content: center; border-radius: 9999px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.45); pointer-events: none; }
+    .edit-cp-via { width: 16px; height: 16px; background: #fff; border: 3px solid #0f172a; }
+    .edit-cp-flag { width: 26px; height: 26px; background: #1e293b; color: #fff; font-size: 14px; border: 2px solid #fff; }
+    .edit-cp-biv { width: 28px; height: 28px; color: #fff; font-size: 14px; border: 2px solid #fff; }
+    .leaflet-dragging .edit-cp-dot { transform: scale(1.25); }
+    .edit-popup .leaflet-popup-content { margin: 8px; min-width: 170px; }
+    .edit-menu { display: flex; flex-direction: column; gap: 6px; }
+    .edit-menu-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; }
+    .edit-menu-btn { text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid #cbd5e1; background: #f8fafc;
+      font-size: 13px; font-weight: 600; color: #0f172a; }
+    .edit-menu-danger { color: #be123c; border-color: #fecdd3; background: #fff1f2; }
+    .edit-menu-hint { font-size: 12px; color: #475569; }
+    .edit-save-btn { font-weight: 600; padding: 6px 10px; border-radius: 8px; }
+    #meteogram-legend { scrollbar-width: none; }
+    #meteogram-legend::-webkit-scrollbar { display: none; }
+    html, body { height: 100%; }
+    body { height: 100vh; height: var(--app-h, 100vh) !important; }
+    @media (max-width: 767px) {
+      /* Tiroir latéral : tout le panneau défile d'un bloc (en-tête compris). */
+      #sidebar { height: var(--app-h, 100vh); overflow-y: auto; overscroll-behavior: contain; }
+      #sidebar > * { flex-shrink: 0; }
+      #sidebar-content { flex: none; overflow: visible; }
+      #sidebar > :last-child { padding-bottom: calc(0.875rem + env(safe-area-inset-bottom)); }
+      /* La météo passe avant la carte : panneau jusqu'à 64 % de l'écran (88 % agrandi). */
+      #elevation-container { height: 84px; }
+      #weather-timeline-container { height: 180px; }
     }
-    @media (min-width: 640px) {
-      #weather-cards-grid {
-        padding-left: 42px;
-        padding-right: 14px;
-        gap: 0;
-        grid-template-columns: var(--weather-cols, repeat(3, minmax(0, 1fr)));
+    @media (max-width: 767px), (max-height: 560px) {
+      #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.64); }
+      body.panel-expanded #elevation-panel { max-height: calc(var(--app-h, 100vh) * 0.88); }
+      body.panel-expanded #weather-timeline-container { height: calc(var(--app-h, 100vh) * 0.45); }
+      body.panel-expanded #elevation-container { height: calc(var(--app-h, 100vh) * 0.2); }
+      #elevation-body {
+        min-height: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
       }
+      #expand-panel-btn { display: inline-flex; }
     }
   </style>
 </head>
-<body class="bg-slate-100 text-slate-800 h-screen w-screen overflow-hidden flex flex-col md:flex-row">
+<body class="bg-slate-100 text-slate-800 w-screen overflow-hidden flex flex-col md:flex-row">
 
   <!-- Toast de notification -->
   <div id="toast" class="fixed top-4 right-4 z-[2500] pointer-events-none opacity-0 -translate-y-2 transition-all duration-300 bg-slate-900 text-white text-sm font-medium px-4 py-2.5 rounded-xl shadow-lg flex items-center gap-2">
@@ -120,13 +179,24 @@
     </div>
   </div>
 
+  <!-- Modale de connexion / création de compte -->
+  <div id="auth-modal" class="fixed inset-0 z-[2400] hidden items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4">
+    <div class="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-sm w-full overflow-hidden">
+      <div class="px-5 py-3 bg-slate-900 text-white flex items-center justify-between">
+        <h3 class="text-sm font-bold">Mon profil randonnée</h3>
+        <button id="auth-modal-close" type="button" aria-label="Fermer" class="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10">✕</button>
+      </div>
+      <div id="auth-modal-body" class="p-4"></div>
+    </div>
+  </div>
+
   <!-- Bouton mobile pour ouvrir le panneau -->
   <button id="mobile-menu-btn" type="button" aria-label="Ouvrir le menu des randonnées"
     class="md:hidden fixed top-3 left-3 z-[1200] bg-white/95 backdrop-blur text-slate-800 border border-slate-200 shadow-md rounded-xl px-3.5 py-2.5 text-sm font-semibold flex items-center gap-2 active:scale-95 transition">
     <svg class="w-4 h-4 text-emerald-700" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
       <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
     </svg>
-    <span>7 Boucles IGN</span>
+    <span>Randonnées</span>
   </button>
 
   <!-- Overlay mobile -->
@@ -143,8 +213,8 @@
           <span class="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300 bg-emerald-500/20 px-2.5 py-0.5 rounded-full mb-1.5">
             <span>Sentiers Réels • IGN 1:25 000</span>
           </span>
-          <h1 class="text-lg font-bold leading-snug">7 Boucles Rando 3 Jours</h1>
-          <p class="text-xs text-slate-300 mt-0.5">Autonomie & 2 bivouacs autour de Pertuis</p>
+          <h1 class="text-lg font-bold leading-snug">Hike Planner</h1>
+          <p class="text-xs text-slate-300 mt-0.5">Randos itinérantes, bivouacs & météo sur le tracé</p>
         </div>
         <button id="close-sidebar-btn" type="button" aria-label="Fermer le panneau"
           class="md:hidden p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10">
@@ -154,18 +224,31 @@
         </button>
       </div>
 
-      <!-- Bouton Vue Globale -->
-      <div class="mt-3">
-        <button id="btn-view-all" type="button"
-          class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border">
-          <span class="flex items-center gap-2">
-            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
-            </svg>
-            <span>Vue globale (7 boucles + Pertuis)</span>
-          </span>
-          <span class="text-[10px] uppercase tracking-wider opacity-85">Carte</span>
-        </button>
+      <div id="sidebar-header-actions">
+        <!-- Compte utilisateur -->
+        <div id="account-box" class="mt-2 flex items-center gap-2 min-h-[26px]"></div>
+
+        <!-- Navigation : recherche / profil / catalogue -->
+        <div class="mt-2 grid grid-cols-2 gap-1.5" data-requires-api>
+          <button type="button" data-nav-tab="search" aria-pressed="false"
+            class="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20">🔎 Rechercher</button>
+          <button type="button" data-nav-tab="mine" aria-pressed="false"
+            class="px-2.5 py-1.5 rounded-xl text-xs font-semibold transition border bg-white/10 text-slate-200 border-white/15 hover:bg-white/20">★ Mes randos</button>
+        </div>
+
+        <!-- Bouton Vue Globale (catalogue) -->
+        <div class="mt-1.5">
+          <button id="btn-view-all" type="button"
+            class="w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between border">
+            <span class="flex items-center gap-2">
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
+              </svg>
+              <span>Catalogue (6 boucles autour de Pertuis)</span>
+            </span>
+            <span class="text-[10px] uppercase tracking-wider opacity-85">Carte</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -223,6 +306,20 @@
         <span id="routing-loader-text">Calcul sur sentiers réels...</span>
       </div>
 
+      <!-- Barre d'outils du mode « Modifier le tracé » -->
+      <div id="edit-toolbar" class="hidden absolute left-1/2 -translate-x-1/2 z-[1100] bg-white/95 backdrop-blur border border-slate-300 shadow-xl rounded-2xl px-2 py-1.5 flex flex-col items-center gap-1">
+        <div class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+          <span id="edit-busy" class="hidden w-3 h-3 rounded-full border-2 border-amber-500 border-t-transparent animate-spin"></span>
+          <span id="edit-stats">—</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button id="edit-undo" type="button" class="edit-tool-btn" title="Annuler" aria-label="Annuler">↶</button>
+          <button id="edit-redo" type="button" class="edit-tool-btn" title="Rétablir" aria-label="Rétablir">↷</button>
+          <button id="edit-done" type="button" class="edit-tool-btn edit-tool-primary">✓ Terminer</button>
+          <button id="edit-cancel" type="button" class="edit-tool-btn" title="Abandonner les modifications" aria-label="Abandonner">✕</button>
+        </div>
+      </div>
+
       <!-- Bouton recentrer -->
       <button id="recenter-map-btn" type="button" title="Recentrer la carte"
         class="absolute bottom-3 right-3 z-[1000] bg-white/95 hover:bg-white active:scale-95 text-slate-700 border border-slate-300 shadow-md rounded-xl px-3 py-2 transition flex items-center gap-1.5 text-xs font-semibold">
@@ -253,7 +350,11 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
             </svg>
           </button>
-          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide truncate">Profil altimétrique</span>
+          <span class="text-xs font-bold text-slate-800 uppercase tracking-wide truncate">Profil & météo</span>
+          <button id="expand-panel-btn" type="button" aria-pressed="false" title="Agrandir le panneau météo"
+            class="items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-md shrink-0">
+            <span id="expand-panel-label">⤢ Agrandir</span>
+          </button>
           <button id="mobile-date-btn" type="button" title="Modifier la date de départ"
             class="md:hidden inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
             <span id="mobile-date-btn-label">J1–J3</span>
@@ -265,8 +366,8 @@
             class="max-w-full min-w-0 text-[11px] sm:text-xs font-semibold text-slate-700 bg-white border border-slate-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
             Sélectionnez une boucle
           </div>
-          <div id="weather-readout"
-            class="hidden max-w-full min-w-0 text-[11px] font-semibold text-emerald-900 bg-emerald-50/90 border border-emerald-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
+          <div id="weather-readout" aria-live="polite"
+            class="hidden max-w-full min-w-0 text-[11px] font-semibold text-indigo-950 bg-indigo-50/90 border border-indigo-200 px-2.5 py-0.5 rounded-lg whitespace-normal break-words leading-snug">
           </div>
         </div>
       </div>
@@ -276,8 +377,8 @@
           <svg class="w-6 h-6 text-slate-300" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 8-8" />
           </svg>
-          <p class="font-medium text-slate-600">Sélectionnez l'une des 7 boucles pour calculer son tracé sur sentiers réels</p>
-          <p class="text-[11px] text-slate-400">Profil altimétrique synchronisé (km, altitude réelle, pente %, J1/J2/J3)</p>
+          <p class="font-medium text-slate-600">Sélectionnez une randonnée pour afficher son profil et sa météo heure par heure</p>
+          <p class="text-[11px] text-slate-400">Profil altimétrique synchronisé (km, altitude réelle, pente %, jours, météo au point)</p>
         </div>
         <div id="elevation-container" class="hidden relative w-full h-[112px] sm:h-[132px] shrink-0 cursor-crosshair">
           <svg id="elevation-svg" class="w-full h-full overflow-visible"></svg>
@@ -285,7 +386,60 @@
         <div id="weather-band" class="hidden w-full shrink-0 flex flex-col gap-1.5">
           <div id="weather-status" role="status" aria-live="polite"
             class="hidden text-[11px] font-medium px-2.5 py-1 rounded-lg border flex flex-wrap items-center justify-between gap-2"></div>
-          <div id="weather-cards-grid"></div>
+          <div id="weather-timeline-wrap" class="hidden w-full flex flex-col gap-1">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-slate-600">
+              <div id="meteogram-legend" class="flex flex-nowrap sm:flex-wrap items-center gap-x-2.5 gap-y-1 whitespace-nowrap overflow-x-auto max-w-full">
+                <span class="font-bold uppercase tracking-wide text-slate-700">Météogramme de la rando</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 h-0.5 bg-red-600 inline-block"></span>temp. <span class="w-3 border-t border-dashed border-red-500 inline-block"></span>ressenti</span>
+                <span class="inline-flex items-center gap-1"><span class="w-2 h-2.5 bg-blue-600 inline-block"></span>pluie <span class="w-2 h-2.5 bg-teal-500 inline-block"></span>averses <span class="w-2 h-2.5 bg-indigo-400 inline-block"></span>neige (0-5 mm/h)</span>
+                <span class="inline-flex items-center gap-0.5" title="Couverture nuageuse par altitude (%)">nuages
+                  <span class="w-2.5 h-2.5 inline-block" style="background:#e2e8f0"></span>10
+                  <span class="w-2.5 h-2.5 inline-block" style="background:#cbd5e1"></span>25
+                  <span class="w-2.5 h-2.5 inline-block" style="background:#94a3b8"></span>50
+                  <span class="w-2.5 h-2.5 inline-block" style="background:#64748b"></span>75
+                  <span class="w-2.5 h-2.5 inline-block" style="background:#475569"></span>90 %</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 h-2.5 inline-block" style="background:#c4a484"></span>relief</span>
+                <span class="inline-flex items-center gap-1"><span class="w-3 border-t border-dashed border-cyan-600 inline-block"></span>iso 0 °C</span>
+                <span>barbules : vent (nœuds)</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <label class="inline-flex items-center gap-1">Départ
+                  <input id="start-hour-input" type="time" step="900" value="08:00"
+                    class="text-[10px] font-semibold border border-slate-300 rounded px-1 py-0.5" /></label>
+                <label class="inline-flex items-center gap-1">Rythme
+                  <select id="pace-select" class="text-[10px] font-semibold border border-slate-300 rounded px-1 py-0.5">
+                    <option value="slow">Tranquille</option>
+                    <option value="normal">Normal</option>
+                    <option value="fast">Rapide</option>
+                  </select></label>
+              </div>
+            </div>
+            <div id="weather-timeline-container" class="relative w-full h-[240px] cursor-crosshair"
+              title="Survolez une heure : météo à la position du randonneur ; cliquez pour la carte des précipitations prévues">
+              <svg id="weather-timeline-svg" class="w-full h-full overflow-visible"></svg>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-600 px-1">
+              <span class="inline-flex items-center gap-1">
+                <button id="map-time-prev" type="button" title="Heure précédente" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">◀</button>
+                <span id="weather-map-time" class="font-semibold text-slate-700"></span>
+                <button id="map-time-next" type="button" title="Heure suivante" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">▶</button>
+                <button id="map-time-play" type="button" title="Animer la prévision sur les heures de la rando" class="px-1.5 py-0.5 rounded border border-slate-300 hover:bg-slate-100">⏵</button>
+              </span>
+              <span class="inline-flex items-center gap-1" title="Intensité des précipitations (mm/h)">
+                <span class="w-3 h-2 inline-block" style="background:#93c5fd"></span>0,1
+                <span class="w-3 h-2 inline-block" style="background:#3b82f6"></span>0,5
+                <span class="w-3 h-2 inline-block" style="background:#22c55e"></span>1
+                <span class="w-3 h-2 inline-block" style="background:#facc15"></span>2
+                <span class="w-3 h-2 inline-block" style="background:#f97316"></span>4
+                <span class="w-3 h-2 inline-block" style="background:#dc2626"></span>8+
+                <span class="w-3 h-2 inline-block ml-1" style="background:#a78bfa"></span>neige
+              </span>
+              <span class="inline-flex items-center gap-1">
+                <span id="weather-radar-time" class="font-semibold text-sky-800"></span>
+                <button id="radar-play" type="button" title="Animer le radar (2 dernières heures)" class="hidden px-1.5 py-0.5 rounded border border-sky-300 text-sky-800 hover:bg-sky-50">⏵ radar 2 h</button>
+              </span>
+            </div>
+          </div>
         </div>
       </div>
     </section>

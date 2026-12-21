@@ -1,0 +1,25 @@
+[Unit]
+Description=Hike Planner API — accounts, saved hikes per user, hike search (arnaud.joubel.ovh/hike-planner/api/)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debian
+Group=debian
+WorkingDirectory=/home/debian/git/hike-planner/server
+Environment=PYTHONUNBUFFERED=1
+Environment=HIKE_DB=/home/debian/git/hike-planner/data/hike_planner.db
+Environment=HIKE_HOST=192.168.32.1
+Environment=HIKE_PORT=8790
+Environment=HIKE_ALLOW_SIGNUP=1
+ExecStart=/usr/bin/python3 -m hike_server serve
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/debian/git/hike-planner/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
