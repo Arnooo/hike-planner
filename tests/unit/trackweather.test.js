@@ -13,13 +13,21 @@ import {
   absHourOf,
   windChillC,
   windDirLabel,
+  pickCloudPositions,
+  buildCloudProfileUrl,
+  indexCloudProfile,
+  cloudColumnAt,
+  weatherCodeLabel,
+  CLOUD_LEVELS,
+  CLOUD_LEVEL_VARS,
   formatPointWeather,
   LAPSE_RATE_C_PER_M,
   MAX_TRACK_SAMPLES,
   TRACK_HOURLY_VARS
 } from '../../src/js/trackweather.js';
 import { sunElevationDeg, isNightAt, localToUtcMs } from '../../src/js/solar.js';
-import { buildMeteogramSvg, meteogramScales, windBarb, skyKind, skyIcon, windColor } from '../../src/js/meteogram.js';
+import { buildMeteogramSvg, meteogramScales, windBarb, skyKind, skyIcon, windColor, smoothPath, PRECIP_MAX_MMH } from '../../src/js/meteogram.js';
+import { altFrac, altOfFrac, coverAtAltitude, buildCloudField, blurField, cloudColor, renderCloudSection, CLOUD_STEPS } from '../../src/js/clouds.js';
 import {
   precipColor,
   precipAlpha,
@@ -44,21 +52,20 @@ function makeProfile() {
   return pts;
 }
 
-function hourlyPayload({ dates, temp = () => 10, wind = () => [20, 270], rain = () => 0, snow = () => 0, cloud = () => [50, 40, 20, 10] }) {
+function hourlyPayload({ dates, temp = () => 10, wind = () => [20, 270], rain = () => 0, snow = () => 0, showers = () => 0, cloud = () => 50, code = () => 3, freezing = () => 1500 }) {
   const time = [];
   const v = Object.fromEntries(TRACK_HOURLY_VARS.map(k => [k, []]));
   for (const d of dates) {
     for (let h = 0; h < 24; h++) {
       time.push(`${d}T${String(h).padStart(2, '0')}:00`);
       const [sp, dir] = wind(d, h);
-      const [cc, lo, mi, hi] = cloud(d, h);
       v.temperature_2m.push(temp(d, h));
-      v.precipitation.push(rain(d, h) + snow(d, h) / 0.7);
+      v.precipitation.push(rain(d, h) + showers(d, h) + snow(d, h) / 0.7);
+      v.showers.push(showers(d, h));
       v.snowfall.push(snow(d, h));
-      v.cloud_cover.push(cc);
-      v.cloud_cover_low.push(lo);
-      v.cloud_cover_mid.push(mi);
-      v.cloud_cover_high.push(hi);
+      v.cloud_cover.push(cloud(d, h));
+      v.weather_code.push(code(d, h));
+      v.freezing_level_height.push(freezing(d, h));
       v.wind_speed_10m.push(sp);
       v.wind_direction_10m.push(dir);
       v.wind_gusts_10m.push(sp * 1.6);
@@ -115,7 +122,7 @@ test('one Open-Meteo request: every track sample at its own elevation, ≤ 10 ho
   assert.equal(q.get('elevation'), '500,1500');
   assert.equal(q.get('forecast_days'), '16');
   assert.equal(q.get('daily'), null, 'no daily block anymore');
-  for (const v of ['cloud_cover_low', 'cloud_cover_mid', 'cloud_cover_high', 'snowfall', 'wind_direction_10m']) {
+  for (const v of ['weather_code', 'showers', 'freezing_level_height', 'snowfall', 'wind_direction_10m']) {
     assert.ok(q.get('hourly').split(',').includes(v), v);
   }
   assert.ok(TRACK_HOURLY_VARS.length <= 10);
@@ -151,13 +158,15 @@ test('weatherAt interpolates space/time, corrects altitude, splits rain/snow, av
     wind: () => [20, 10],
     rain: (d, h) => (h === 15 ? 2.4 : 0),
     snow: (d, h) => (h === 16 ? 1.4 : 0),
-    cloud: () => [100, 90, 60, 0]
+    showers: (d, h) => (h === 17 ? 0.8 : 0),
+    code: (d, h) => (h === 16 ? 73 : 3),
+    freezing: () => 1200
   }));
   const mid = weatherAt(samples, [s0, s1], 5, 1000, '2026-12-20', 14.5);
   assert.ok(Math.abs(mid.tempC - 8.45) < 1e-6, mid.tempC);
   assert.ok(mid.windDirDeg < 1 || mid.windDirDeg > 359, mid.windDirDeg);
   assert.equal(windDirLabel(mid.windDirDeg), 'N');
-  assert.equal(mid.cloudLow, (40 + 90) / 2);
+  assert.equal(mid.freezingM, 1350); // (1500 + 1200) / 2
   const higher = weatherAt(samples, [s0, s1], 5, 1200, '2026-12-20', 14.5);
   assert.ok(Math.abs(mid.tempC - higher.tempC - 200 * LAPSE_RATE_C_PER_M) < 1e-9);
   const wet = weatherAt(samples, [s0, s1], 9, 1400, '2026-12-20', 14.2);
@@ -165,6 +174,10 @@ test('weatherAt interpolates space/time, corrects altitude, splits rain/snow, av
   assert.equal(wet.snowCm, 0);
   const snowy = weatherAt(samples, [s0, s1], 9, 1400, '2026-12-20', 15.5);
   assert.ok(Math.abs(snowy.snowCm - 1.4) < 1e-9 && snowy.rainMm < 1e-9, JSON.stringify(snowy));
+  assert.equal(snowy.code, 73);
+  const showery = weatherAt(samples, [s0, s1], 9, 1400, '2026-12-20', 16.5);
+  assert.equal(showery.showersMm, 0.8);
+  assert.ok(showery.rainMm < 1e-9, 'showers are not counted as continuous rain');
   assert.equal(weatherAt(samples, [s0, s1], 5, 1000, '2027-01-30', 12), null);
 });
 
@@ -217,10 +230,12 @@ test('buildTripHours follows the hiker hour by hour: walk, bivouac at night, pad
 
 test('formatPointWeather renders a compact French readout with feels-like and clouds', () => {
   const txt = formatPointWeather(
-    { tempC: -3.24, feelsC: -9, cloudPct: 80, windKmh: 35, gustKmh: 60, windDirDeg: 315, rainMm: 0, snowCm: 0.5 },
+    { tempC: -3.24, feelsC: -9, cloudPct: 80, code: 71, windKmh: 35, gustKmh: 60, windDirDeg: 315, rainMm: 0, showersMm: 0, snowCm: 0.5, freezingM: 1234 },
     { clock: '14:20', alt: 1650 }
   );
-  assert.match(txt, /^14:20 · 1\s?650 m · -3,2 °C \(ress\. -9\) · nuages 80 % · vent NO 35 km\/h \(raf\. 60\) · neige 0,5 cm\/h$/);
+  assert.match(txt, /^14:20 · 1\s?650 m · -3,2 °C \(ress\. -9\) · neige faible · nuages 80 % · vent NO 35 km\/h \(raf\. 60\) · neige 0,5 cm\/h · iso 0° 1230 m$/);
+  assert.equal(weatherCodeLabel(77), 'neige roulée');
+  assert.equal(weatherCodeLabel(NaN), '');
   assert.match(formatPointWeather({ tempC: 5, feelsC: 5, windKmh: 5, gustKmh: 6, windDirDeg: 90, rainMm: 0, snowCm: 0 }), /sec$/);
   assert.equal(formatPointWeather(null), '');
 });
@@ -236,16 +251,20 @@ test('wind barbs follow the knots convention (half = 5 kt, full = 10 kt, pennant
   assert.equal(count(b65, /<path /g), 1); // pennant
   assert.match(windBarb(0, 0, 0, 2), /data-kt="0"><circle/); // calm
   assert.equal(windBarb(0, 0, NaN, 10), '');
-  assert.equal(windColor(10), '#16a34a');
+  assert.equal(windColor(10), '#334155');
   assert.equal(windColor(75), '#b91c1c');
 });
 
-test('sky icons: clear / partly / cloudy / overcast, rain and snow, sun or moon', () => {
-  assert.deepEqual(skyKind({ cloudPct: 10, rainMm: 0, snowCm: 0 }), { sky: 'clear', rain: false, snow: false });
-  assert.deepEqual(skyKind({ cloudPct: 95, rainMm: 1, snowCm: 0.5 }), { sky: 'overcast', rain: true, snow: true });
-  assert.match(skyIcon(0, 0, { cloudPct: 10 }, false), /#facc15/);
-  assert.doesNotMatch(skyIcon(0, 0, { cloudPct: 10 }, true), /#facc15/);
-  assert.match(skyIcon(0, 0, { cloudPct: 50, rainMm: 1 }, false), /data-sky="partly\+rain"/);
+test('sky icons follow the WMO weather code (fallback on cloud cover), sun or moon', () => {
+  assert.deepEqual(skyKind({ code: 0 }), { sky: 'clear', precip: 'none' });
+  assert.deepEqual(skyKind({ code: 45 }), { sky: 'fog', precip: 'none' });
+  assert.deepEqual(skyKind({ code: 73 }), { sky: 'overcast', precip: 'snow' });
+  assert.deepEqual(skyKind({ code: 81 }), { sky: 'partly', precip: 'showers' });
+  assert.deepEqual(skyKind({ code: 95 }), { sky: 'overcast', precip: 'thunder' });
+  assert.deepEqual(skyKind({ cloudPct: 10, rainMm: 0, snowCm: 0 }), { sky: 'clear', precip: 'none' });
+  assert.match(skyIcon(0, 0, { code: 0 }, false), /#facc15/);
+  assert.doesNotMatch(skyIcon(0, 0, { code: 0 }, true), /#facc15/);
+  assert.match(skyIcon(0, 0, { code: 95 }, false), /data-precip="thunder"/);
 });
 
 test('meteogram SVG: walk windows, nights, clouds, precip, temperature, bivouac, notes', () => {
@@ -258,26 +277,35 @@ test('meteogram SVG: walk windows, nights, clouds, precip, temperature, bivouac,
     temp: (d, h) => (h < 7 ? -4 : 6),
     rain: (d, h) => (d === '2026-12-20' && h === 10 ? 1.5 : 0),
     snow: (d, h) => (d === '2026-12-21' && h === 4 ? 2 : 0),
-    cloud: () => [80, 70, 30, 5]
+    showers: (d, h) => (d === '2026-12-20' && h === 15 ? 0.6 : 0),
+    code: (d, h) => (d === '2026-12-21' && h === 6 ? 95 : 3)
   })));
   const { hours, nights } = buildTripHours(profile, tl, stageDates, samples, series);
   const { svg, xOfAbs, absOfX } = buildMeteogramSvg({
-    hours, nights, days: tl.days, dayColors: { 1: '#2563eb', 2: '#ea580c' }, width: 900, height: 210
+    hours, nights, days: tl.days, dayColors: { 1: '#2563eb', 2: '#ea580c' }, width: 900, height: 240,
+    cloudImage: 'data:image/png;base64,AAAA', nowAbs: 12.5
   });
   const count = cls => (svg.match(new RegExp(`class="${cls}"`, 'g')) || []).length;
   assert.equal(count('mg-walk'), hours.filter(h => h.phase === 'walk').length);
   assert.ok(count('mg-night') > 10);
-  assert.equal(count('mg-cloud'), hours.length * 2); // low + mid >= 8 %, high (5 %) skipped
+  assert.equal(count('mg-clouds'), 1);
+  assert.equal(count('mg-terrain'), 1);
+  assert.equal(count('mg-iso0'), 1);
+  assert.equal(count('mg-now'), 1);
   assert.equal(count('mg-rain'), 1);
+  assert.equal(count('mg-showers'), 1);
   assert.ok(count('mg-snow') >= 1);
+  assert.ok((svg.match(/class="mg-mark"[^>]*>(<tspan[^>]*>)?(✱|⚡)/g) || []).length >= 2, 'snow and thunder marks');
   assert.equal(count('mg-temp'), 1);
+  assert.equal(count('mg-feels'), 1);
   assert.equal(count('mg-bivouac'), 1);
   assert.ok(count('mg-barb') > 5 && count('mg-icon') > 5);
   assert.ok(svg.includes('id="mg-hover-line"'));
-  assert.ok(svg.includes('>dim 20/12<'));
+  assert.ok(svg.includes('>dimanche 20.12<'));
   assert.equal(Math.round(absOfX(xOfAbs(30))), 30);
   const noWx = buildTripHours(profile, tl, stageDates, samples, []);
-  const blank = buildMeteogramSvg({ hours: noWx.hours, days: tl.days, dayNotes: { 1: 'Date passée', 2: 'Hors fenêtre (16 j)' }, width: 900, height: 210 });
+  const blank = buildMeteogramSvg({ hours: noWx.hours, days: tl.days, dayNotes: { 1: 'Date passée', 2: 'Hors fenêtre (16 j)' }, width: 900, height: 240 });
+  assert.ok(!blank.svg.includes('mg-clouds') && !blank.svg.includes('mg-now'));
   assert.ok(blank.svg.includes('J2 · Hors fenêtre (16 j)'));
   assert.equal((blank.svg.match(/class="mg-temp"/g) || []).length, 0);
   assert.equal(buildMeteogramSvg({ hours: [], width: 10, height: 10 }).svg, '');
@@ -286,10 +314,12 @@ test('meteogram SVG: walk windows, nights, clouds, precip, temperature, bivouac,
 test('meteogram scales keep a minimum temperature span and include 0 mm', () => {
   const s = meteogramScales([{ weather: { tempC: 5, precipMm: 0 } }], 20, 100);
   assert.ok(s.tMax - s.tMin >= 8);
-  assert.equal(s.pMax, 2);
+  assert.equal(s.pMax, PRECIP_MAX_MMH);
   assert.equal(s.yPrecip(0), 100);
+  assert.equal(s.yPrecip(99), 20, 'precipitation is clipped to the fixed 0-5 mm/h scale');
   assert.equal(s.yAlt(0), 100);
   assert.equal(s.yAlt(12), 20);
+  assert.ok(s.yAlt(1.5) < 100 - 80 * 0.25, 'non-linear axis gives the low clouds room');
 });
 
 // ---------------------------------------------------------------------------- weather map
@@ -325,4 +355,73 @@ test('a very short stage still gets a walking hour (overlap >= 1 min)', () => {
   const walk1 = hours.filter(h => h.phase === 'walk' && h.day === 1);
   assert.deepEqual(walk1.map(h => h.hour), [8]);
   assert.ok(walk1[0].km > 0 && walk1[0].km <= 1);
+});
+
+// ---------------------------------------------------------------------------- clouds
+test('cloud profile request: key positions, 14 pressure levels, trip dates only', () => {
+  const samples = pickTrackSamples(makeProfile(), { stepKm: 2 });
+  const pos = pickCloudPositions(samples);
+  assert.deepEqual(pos.map(p => p.km), [0, 8, 16]); // start, bivouac, end
+  const url = new URL(buildCloudProfileUrl(pos, '2026-12-20', '2026-12-21'));
+  assert.equal(url.searchParams.get('hourly').split(',').length, 14);
+  assert.equal(url.searchParams.get('start_date'), '2026-12-20');
+  assert.equal(url.searchParams.get('forecast_days'), null);
+  assert.equal(CLOUD_LEVELS.length, CLOUD_LEVEL_VARS.length);
+  const many = Array.from({ length: 12 }, (_, i) => ({ km: i, day: i + 1, lat: 44, lon: 5, alt: 0 }));
+  assert.equal(pickCloudPositions(many).length, 6);
+});
+
+test('cloudColumnAt interpolates between positions and hours', () => {
+  const mk = val => {
+    const hourly = { time: ['2026-12-20T10:00', '2026-12-20T11:00'] };
+    CLOUD_LEVEL_VARS.forEach((v, i) => { hourly[v] = [val(i, 0), val(i, 1)]; });
+    return indexCloudProfile({ hourly });
+  };
+  const a = mk(() => 0);
+  const b = mk((lvl, t) => (lvl === 5 ? 100 : 0) + t * 0);
+  const col = cloudColumnAt([{ km: 0 }, { km: 10 }], [a, b], 5, '2026-12-20', 10.5);
+  assert.equal(col.length, 14);
+  assert.equal(col[5], 50);
+  assert.equal(col[0], 0);
+  assert.equal(cloudColumnAt([{ km: 0 }], [a], 0, '2027-01-01', 10), null);
+  assert.equal(indexCloudProfile({ hourly: { time: [] } }), null);
+});
+
+test('non-linear altitude axis and vertical interpolation', () => {
+  assert.equal(altFrac(0), 0);
+  assert.equal(altFrac(12), 1);
+  assert.ok(altFrac(1.5) > 0.3 && altFrac(1.5) < 0.33);
+  assert.ok(Math.abs(altOfFrac(altFrac(4.2)) - 4.2) < 1e-9);
+  const levels = [0.5, 1.5, 3];
+  assert.equal(coverAtAltitude([0, 100, 0], levels, 1), 50);
+  assert.equal(coverAtAltitude([20, 0, 0], levels, 0.1), 20);
+  assert.ok(Number.isNaN(coverAtAltitude(null, levels, 1)));
+});
+
+test('cloud section: field, smoothing, 5 grey steps, transparent clear sky and missing hours', () => {
+  const levelsKm = CLOUD_LEVELS.map(l => l.km);
+  const low = CLOUD_LEVELS.map(l => (l.km < 2 ? 100 : 0));
+  const columns = [low, low, null, low];
+  const field = buildCloudField(columns, levelsKm, 32);
+  assert.equal(field.length, 32 * 4);
+  assert.ok(field[0] > 99 && field[31 * 4] < 1, 'cloudy at the bottom, clear at the top');
+  assert.ok(Number.isNaN(field[2]));
+  const blurred = blurField(field, 32, 4, 2);
+  assert.ok(Number.isNaN(blurred[2]) && blurred[0] > 50);
+  assert.equal(cloudColor(3), null);
+  assert.deepEqual(cloudColor(100).slice(0, 3), CLOUD_STEPS[4].rgb);
+  assert.ok(cloudColor(30)[3] > cloudColor(9)[3]);
+  const px = renderCloudSection(columns, levelsKm, 8, 16, 32);
+  const alphaAt = (x, y) => px[(y * 8 + x) * 4 + 3];
+  assert.ok(alphaAt(0, 15) > 150, 'low cloud painted near the ground');
+  assert.equal(alphaAt(0, 0), 0, 'clear sky at 12 km stays transparent');
+  assert.equal(alphaAt(5, 15), 0, 'hour without data stays transparent');
+});
+
+test('smoothPath draws a Catmull-Rom Bézier through every point', () => {
+  const d = smoothPath([[0, 0], [10, 10], [20, 0]]);
+  assert.match(d, /^M0\.0,0\.0 C/);
+  assert.equal((d.match(/C/g) || []).length, 2);
+  assert.ok(d.endsWith('20.0,0.0'));
+  assert.equal(smoothPath([[0, 0]]), '');
 });

@@ -11,10 +11,12 @@ Outil générique de planification de randonnées multi-jours, servi sous
   **profil** de l'utilisateur (persistance côté serveur, SQLite).
 - **Catalogue** : les 6 boucles de 3 jours autour de Pertuis (aussi importées dans le profil Arnaud).
 - **Météogramme de la rando** : heure par heure sur tout le séjour (nuits comprises), à la
-  position et à l'altitude du randonneur (en marche, au bivouac) : pictos ciel jour / nuit,
-  barbules de vent (nœuds), nébulosité basse / moyenne / haute avec votre altitude,
-  précipitations pluie / neige (mm/h), température (min / max), minimum de la nuit au bivouac ;
-  survol du profil ou du météogramme = météo exacte de l'heure et marqueur sur la carte.
+  position et à l'altitude du randonneur (en marche, au bivouac) : jours nommés, créneaux de
+  marche J1…JN, pictos d'après le code temps WMO (jour / nuit), barbules de vent (nœuds),
+  **coupe verticale des nuages** (14 niveaux de pression, axe d'altitude non linéaire, 5 niveaux
+  de gris), relief sous le randonneur, **isotherme 0 °C**, précipitations pluie / averses / neige
+  (0-5 mm/h) avec symboles ✱ neige, × neige roulée, ⚡ orage, température lissée et ressenti,
+  minimum de la nuit au bivouac, ligne « maintenant » ; survol = météo exacte et marqueur carte.
 - **Calques météo** : radar des précipitations en direct (RainViewer, animation 2 h) et
   prévision des précipitations Open-Meteo à l'heure choisie (◀ ▶, lecture sur les heures de la rando).
 
@@ -39,7 +41,8 @@ hike-planner/
 │       ├── timing.js         # Horaires de marche (DIN 33466, heure de départ, rythme)
 │       ├── trackweather.js   # Météo le long du tracé, série horaire du séjour (marche + bivouacs)
 │       ├── solar.js          # Hauteur du soleil (jour / nuit)
-│       ├── meteogram.js      # Météogramme SVG (pictos, barbules, nuages, précip., température)
+│       ├── meteogram.js      # Météogramme SVG (pictos WMO, barbules, précip., température, iso 0 °C)
+│       ├── clouds.js         # Coupe verticale des nuages (champ temps × altitude, lissage, paliers)
 │       └── weathermap.js     # Calques carte : radar RainViewer, prévision des précipitations
 ├── server/                   # Backend Python 3.11, bibliothèque standard uniquement
 │   ├── hike_server/

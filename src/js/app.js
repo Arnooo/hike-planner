@@ -18,7 +18,9 @@ import {
   getTodayParisISO,
   mapStageDates,
   classifyForecastWindow,
-  formatDateLabelFr
+  formatDateLabelFr,
+  addDaysISO,
+  parseISODateUTC
 } from './dates.js';
 import { resolveStagesWeather } from './weather.js';
 import { computeTimeline, timeAtKm, formatClock, formatDuration, PACE_PRESETS } from './timing.js';
@@ -31,8 +33,14 @@ import {
   weatherAt,
   buildTripHours,
   absHourOf,
-  formatPointWeather
+  formatPointWeather,
+  pickCloudPositions,
+  buildCloudProfileUrl,
+  indexCloudProfile,
+  cloudColumnAt,
+  CLOUD_LEVELS
 } from './trackweather.js';
+import { renderCloudSection } from './clouds.js';
 import { buildMeteogramSvg } from './meteogram.js';
 import { createRainRadarLayer, createPrecipForecastLayer } from './weathermap.js';
 import * as API from './api.js';
@@ -430,6 +438,63 @@ async function fetchTrackWeatherCached(samples, todayISO) {
   }
 }
 
+/**
+ * Profils nuageux (14 niveaux de pression) aux positions clés, limités aux dates du séjour
+ * comprises dans la fenêtre de prévision. Optionnel : en cas d'échec, pas de coupe verticale.
+ */
+const cloudCache = new Map();
+async function fetchCloudProfilesCached(positions, stageDates, todayISO) {
+  if (!positions.length || !stageDates.length) return null;
+  const maxISO = addDaysISO(todayISO, 15);
+  const start = stageDates[0].dateISO < todayISO ? todayISO : stageDates[0].dateISO;
+  const end = stageDates[stageDates.length - 1].dateISO > maxISO ? maxISO : stageDates[stageDates.length - 1].dateISO;
+  if (start > end) return null;
+  const url = buildCloudProfileUrl(positions, start, end);
+  const hit = cloudCache.get(url);
+  if (hit && Date.now() - hit.cachedAt < WEATHER_TTL_MS) return hit.promise;
+  const promise = (async () => {
+    const res = await fetchWithTimeout(url, 15000);
+    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+    const payload = await res.json();
+    const list = Array.isArray(payload) ? payload : [payload];
+    const profiles = positions.map((_, i) => indexCloudProfile(list[Math.min(i, list.length - 1)]));
+    return profiles.some(Boolean) ? profiles : null;
+  })();
+  cloudCache.set(url, { cachedAt: Date.now(), promise });
+  promise.catch(() => cloudCache.delete(url));
+  return promise;
+}
+
+/** Heure absolue (depuis minuit du J1) de l'instant présent à Paris, ou null. */
+function nowAbsHour(firstDateISO) {
+  const first = parseISODateUTC(firstDateISO);
+  const today = parseISODateUTC(getTodayParisISO());
+  if (!first || !today) return null;
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Paris', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date());
+  const hh = Number(parts.find(x => x.type === 'hour')?.value);
+  const mm = Number(parts.find(x => x.type === 'minute')?.value);
+  return ((today - first) / 86400000) * 24 + hh + mm / 60;
+}
+
+/** Coupe verticale des nuages du séjour -> dataURL PNG (null si pas de profils). */
+function buildCloudImage(state, hours) {
+  if (!state.cloudProfiles || !state.cloudPositions?.length) return null;
+  const columns = hours.map(h => cloudColumnAt(state.cloudPositions, state.cloudProfiles, h.km, h.dateISO, h.hour + 0.5));
+  if (!columns.some(Boolean)) return null;
+  const W = Math.max(60, hours.length * 6);
+  const H = 160;
+  const rgba = renderCloudSection(columns, CLOUD_LEVELS.map(l => l.km), W, H);
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(W, H);
+  img.data.set(rgba);
+  ctx.putImageData(img, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
 function updateDateSelectorUI(startDateISO) {
   const stageDates = mapStageDates(startDateISO, currentDayCount());
   const preview = document.getElementById('date-range-preview');
@@ -567,6 +632,8 @@ function renderWeatherTimeline() {
     dayColors: Object.fromEntries(state.routed.stages.map(st => [st.day, st.color || dayColor(st.day)])),
     dayNotes: Object.fromEntries(days.map(d => [d.day, dayWeatherNote(state, d.day)])),
     hideDates: currentTimeline.datesUnknown,
+    nowAbs: currentTimeline.datesUnknown ? null : nowAbsHour(state.stageDates[0].dateISO),
+    cloudImage: currentTimeline.datesUnknown || state.loading ? null : buildCloudImage(state, currentTimeline.hours),
     width,
     height
   });
@@ -739,7 +806,8 @@ async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
   const stageDates = mapStageDates(selectedStartDate, dayCount);
   const windowInfo = classifyForecastWindow(selectedStartDate, todayISO, 16, dayCount);
   const samples = pickTrackSamples(routed.profile);
-  const base = { loopId: loop.id, routed, stageDates, windowInfo, samples, seriesList: null };
+  const cloudPositions = pickCloudPositions(samples);
+  const base = { loopId: loop.id, routed, stageDates, windowInfo, samples, seriesList: null, cloudPositions, cloudProfiles: null };
 
   if (windowInfo.availableDays.length === 0) {
     const resolved = resolveStagesWeather(null, stageDates, windowInfo);
@@ -752,11 +820,17 @@ async function refreshWeatherForLoop(loop, routed, expectedViewSeq) {
   renderWeatherBand(currentWeatherState);
 
   try {
+    const cloudsPromise = fetchCloudProfilesCached(cloudPositions, stageDates, todayISO).catch(() => null);
     const { forecastByDate, seriesList } = await fetchTrackWeatherCached(samples, todayISO);
     if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
     const resolved = resolveStagesWeather(forecastByDate, stageDates, windowInfo);
     currentWeatherState = { ...base, seriesList, resolved, loading: false };
     renderWeatherBand(currentWeatherState);
+    const cloudProfiles = await cloudsPromise;
+    if (cloudProfiles && reqSeq === weatherReqSeq && currentView === loop.id && currentWeatherState?.loopId === loop.id) {
+      currentWeatherState = { ...currentWeatherState, cloudProfiles };
+      renderWeatherTimeline();
+    }
   } catch (_err) {
     if (reqSeq !== weatherReqSeq || expectedViewSeq !== viewSeq || currentView !== loop.id) return;
     const resolved = resolveStagesWeather(null, stageDates, windowInfo);

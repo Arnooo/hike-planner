@@ -144,7 +144,8 @@ def setup_standard_mocks(
         req_id = params["requestId"]
         if "api.open-meteo.com" in url:
             if open_meteo_urls is not None:
-                open_meteo_urls.append(url)
+                if "cloud_cover_1000hPa" not in url:  # track weather only (not the cloud section)
+                    open_meteo_urls.append(url)
             client.fulfill_json(req_id, payload)
         elif "brouter.de" in url:
             if brouter_urls is not None:
@@ -703,14 +704,21 @@ def t1_1e_02_open_meteo_query_contract(srv: DualMountStaticServer) -> None:
             assert required_param in last_url, f"Missing {required_param} in Open-Meteo URL: {last_url}"
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(last_url).query)
         hourly = q["hourly"][0].split(",")
-        for var in ("temperature_2m", "precipitation", "snowfall", "cloud_cover_low", "cloud_cover_mid",
-                    "cloud_cover_high", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m"):
+        for var in ("temperature_2m", "precipitation", "showers", "snowfall", "cloud_cover", "weather_code",
+                    "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "freezing_level_height"):
             assert var in hourly, f"Meteogram variable {var} missing: {hourly}"
         assert len(hourly) <= 10 and "daily" not in q, f"Fair-use weight: {q}"
         lats = [float(x) for x in q["latitude"][0].split(",")]
         assert len(lats) == len(q["elevation"][0].split(",")) and all(44.0 <= la <= 44.15 for la in lats), (
             f"Track samples of the digne loop expected: {lats}"
         )
+        # separate, light request for the vertical cloud section: 14 pressure levels, trip dates only
+        cdp.wait_for_js("performance.getEntriesByType('resource').some(e => e.name.includes('cloud_cover_1000hPa'))")
+        cloud_url = cdp.eval_js("performance.getEntriesByType('resource').map(e => e.name).filter(n => n.includes('cloud_cover_1000hPa')).pop()")
+        cq = urllib.parse.parse_qs(urllib.parse.urlsplit(cloud_url).query)
+        assert len(cq["hourly"][0].split(",")) == 14 and "forecast_days" not in cq, cq
+        assert cq["start_date"] == [add_days_iso(today_iso, 1)] and cq["end_date"] == [add_days_iso(today_iso, 3)], cq
+        assert 2 <= len(cq["latitude"][0].split(",")) <= 6, f"key positions only: {cq['latitude']}"
 
 
 def t1_1e_03_weather_band_metrics_and_alignment(srv: DualMountStaticServer) -> None:
@@ -1709,7 +1717,8 @@ def t5_01_open_meteo_500_and_200_error_retry_recovery(srv: DualMountStaticServer
             url = params["request"]["url"]
             req_id = params["requestId"]
             if "api.open-meteo.com" in url:
-                om_calls.append(url)
+                if "cloud_cover_1000hPa" not in url:  # count the track weather calls only
+                    om_calls.append(url)
                 if om_mode["state"] == "http_500":
                     client.fulfill_text(req_id, "Internal Server Error", status=500)
                 elif om_mode["state"] == "json_error":
@@ -1997,7 +2006,8 @@ def t5_05_weather_inflight_dedup_mobile_date_btn_ign_x_global_popup(srv: DualMou
             req_id = params["requestId"]
             if "api.open-meteo.com" in url:
                 if "6.2" in url:  # digne lon ~6.25
-                    digne_om_urls.append(url)
+                    if "cloud_cover_1000hPa" not in url:
+                        digne_om_urls.append(url)
                     client.fulfill_json_delayed(req_id, payload, delay_s=1.2)
                 else:
                     client.fulfill_json(req_id, payload)
@@ -2310,7 +2320,7 @@ def t6_04_weather_map_layers(srv: DualMountStaticServer) -> None:
         url = params["request"]["url"]
         req_id = params["requestId"]
         if "api.open-meteo.com" in url:
-            if "start_date=" in url:
+            if "hourly=precipitation,snowfall" in url:
                 grid_urls.append(url)
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
                 n = len(q["latitude"][0].split(","))
@@ -2454,6 +2464,88 @@ def t6_05_mobile_small_screen_scrolls_to_bottom(srv: DualMountStaticServer) -> N
         assert_no_js_errors(cdp)
 
 
+def t6_06_meteogram_cloud_section_iso0_codes(srv: DualMountStaticServer) -> None:
+    """Vertical cloud section (pressure levels), freezing level, WMO-code icons, symbol strip."""
+    today_iso = today_paris_iso()
+    payload = build_open_meteo_payload(
+        today_iso,
+        days_override={2: {"snowfall_sum": 6.0, "rain_sum": 0.0, "showers_sum": 0.0}},
+    )
+    levels = [1000, 975, 950, 925, 900, 850, 800, 700, 600, 500, 400, 300, 250, 200]
+    cloud_requests: list[str] = []
+
+    def cloud_payload(url: str) -> list[dict]:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        start, end = q["start_date"][0], q["end_date"][0]
+        times = []
+        d = start
+        while d <= end:
+            times += [f"{d}T{h:02d}:00" for h in range(24)]
+            d = add_days_iso(d, 1)
+        hourly = {"time": times}
+        for lvl in levels:
+            # thick low cloud deck (850-1000 hPa), clear above
+            hourly[f"cloud_cover_{lvl}hPa"] = [95 if lvl >= 850 else 0 for _ in times]
+        n = len(q["latitude"][0].split(","))
+        return [{"utc_offset_seconds": 3600, "hourly": hourly}] * n
+
+    def handler(client: ChromiumCDP, params: dict) -> None:
+        url = params["request"]["url"]
+        req_id = params["requestId"]
+        if "api.open-meteo.com" in url:
+            if "cloud_cover_1000hPa" in url:
+                cloud_requests.append(url)
+                client.fulfill_json(req_id, cloud_payload(url))
+            else:
+                client.fulfill_json(req_id, payload)
+        elif "brouter.de" in url:
+            client.fulfill_json(req_id, build_brouter_echo(url))
+        else:
+            client.continue_request(req_id)
+
+    with ChromiumCDP(viewport_width=1440, viewport_height=1000) as cdp:
+        cdp.set_fetch_routes(
+            [
+                {"urlPattern": "*api.open-meteo.com*", "requestStage": "Request"},
+                {"urlPattern": "*brouter.de*", "requestStage": "Request"},
+            ],
+            handler,
+        )
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        set_date_input(cdp, "#start-date-input", add_days_iso(today_iso, 1))
+        cdp.wait_for_js("document.querySelector('#weather-timeline-svg .mg-clouds') !== null", timeout=15)
+        info = cdp.eval_js(
+            """(() => { const q = c => document.querySelectorAll('#weather-timeline-svg .' + c);
+              const img = q('mg-clouds')[0];
+              return { href: (img.getAttribute('href') || '').slice(0, 22), iso0: q('mg-iso0').length,
+                terrain: q('mg-terrain').length, feels: q('mg-feels').length,
+                snowIcons: [...q('mg-icon')].filter(i => i.dataset.precip === 'snow').length,
+                marks: [...q('mg-mark')].map(m => m.textContent).join(''),
+                dates: [...q('mg-date')].map(d => d.textContent),
+                legend: document.getElementById('meteogram-legend').textContent }; })()"""
+        )
+        assert info["href"] == "data:image/png;base64,", info
+        assert info["iso0"] >= 1 and info["terrain"] == 1 and info["feels"] >= 1, info
+        assert info["snowIcons"] >= 1 and "✱" in info["marks"], info
+        assert len(info["dates"]) == 3 and all(re.match(r"^\w+ \d\d\.\d\d$", d) for d in info["dates"]), info
+        assert "90 %" in info["legend"] and "iso 0 °C" in info["legend"], info
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(cloud_requests[-1]).query)
+        assert q["start_date"] == [add_days_iso(today_iso, 1)], q
+        # the low cloud deck is painted at the bottom of the section, the sky above stays clear
+        alpha = cdp.eval_js(
+            """(async () => { const img = new Image(); img.src = document.querySelector('#weather-timeline-svg .mg-clouds').getAttribute('href');
+              await img.decode(); const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+              const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0); const x = Math.floor(img.width / 2);
+              return { low: ctx.getImageData(x, img.height - 5, 1, 1).data[3], high: ctx.getImageData(x, 3, 1, 1).data[3] }; })()"""
+        )
+        assert alpha["low"] > 150 and alpha["high"] == 0, alpha
+        hover_elevation_fraction(cdp, 0.5)
+        ro = get_combined_readout(cdp)
+        assert "iso 0°" in ro and re.search(r"J2 [^·]+ · \d\d:\d\d", ro), ro
+        assert_no_js_errors(cdp)
+
+
 TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     # Tier 1 (26)
     (1, "T1-1A-01", t1_1a_01_dist_relative_paths),
@@ -2533,6 +2625,7 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (6, "T6-03", t6_03_hourly_track_weather_timeline_and_exact_hover),
     (6, "T6-04", t6_04_weather_map_layers),
     (6, "T6-05", t6_05_mobile_small_screen_scrolls_to_bottom),
+    (6, "T6-06", t6_06_meteogram_cloud_section_iso0_codes),
 ]
 
 

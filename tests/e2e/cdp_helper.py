@@ -786,6 +786,8 @@ def build_open_meteo_payload(
     h_wind: list[float] = []
     h_wind_dir: list[float] = []
     h_gust: list[float] = []
+    h_code: list[int] = []
+    h_freeze: list[float] = []
 
     for i in range(16):
         d_iso = add_days_iso(today_iso, i)
@@ -820,6 +822,8 @@ def build_open_meteo_payload(
             h_wind.append(float(10 + (hr % 6) * 5))  # 10..35 km/h
             h_wind_dir.append(float((270 + hr * 15) % 360))
             h_gust.append(float(20 + (hr % 6) * 9))
+            h_code.append(73 if sn > 0 else (61 if rn > 0 else 3))
+            h_freeze.append(float(1500 - i * 20))
 
     return {
         "latitude": lat,
@@ -864,6 +868,8 @@ def build_open_meteo_payload(
             "wind_speed_10m": h_wind,
             "wind_direction_10m": h_wind_dir,
             "wind_gusts_10m": h_gust,
+            "weather_code": h_code,
+            "freezing_level_height": h_freeze,
             "temperature_2m": h_temp,
             "cloud_cover": h_cloud,
             "rain": h_rain,

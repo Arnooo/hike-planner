@@ -12,15 +12,28 @@ import { isNightAt } from './solar.js';
 export const TRACK_HOURLY_VARS = Object.freeze([
   'temperature_2m',
   'precipitation',
+  'showers',
   'snowfall',
   'cloud_cover',
-  'cloud_cover_low',
-  'cloud_cover_mid',
-  'cloud_cover_high',
+  'weather_code',
   'wind_speed_10m',
   'wind_direction_10m',
-  'wind_gusts_10m'
+  'wind_gusts_10m',
+  'freezing_level_height'
 ]);
+
+/**
+ * Niveaux de pression pour la coupe verticale des nuages, avec l'altitude de l'atmosphère
+ * standard (OACI) : évite de demander 14 hauteurs géopotentielles en plus.
+ */
+export const CLOUD_LEVELS = Object.freeze([
+  { hPa: 1000, km: 0.11 }, { hPa: 975, km: 0.32 }, { hPa: 950, km: 0.54 }, { hPa: 925, km: 0.76 },
+  { hPa: 900, km: 0.99 }, { hPa: 850, km: 1.46 }, { hPa: 800, km: 1.95 }, { hPa: 700, km: 3.01 },
+  { hPa: 600, km: 4.21 }, { hPa: 500, km: 5.57 }, { hPa: 400, km: 7.18 }, { hPa: 300, km: 9.16 },
+  { hPa: 250, km: 10.36 }, { hPa: 200, km: 11.78 }
+]);
+export const CLOUD_LEVEL_VARS = Object.freeze(CLOUD_LEVELS.map(l => `cloud_cover_${l.hPa}hPa`));
+export const MAX_CLOUD_POSITIONS = 6;
 
 /** Gradient thermique standard (°C par mètre) pour corriger l'altitude exacte du point. */
 export const LAPSE_RATE_C_PER_M = 0.0065;
@@ -224,17 +237,20 @@ export function weatherAt(samples, seriesList, km, alt, dateISO, hour) {
   const near = t < 0.5 ? sa : sb;
   const precipMm = sampleAt(near, 'precipitation', dateISO, hour, 'bucket') ?? 0;
   const snowCm = sampleAt(near, 'snowfall', dateISO, hour, 'bucket') ?? 0;
+  const showersMm = Math.min(precipMm, sampleAt(near, 'showers', dateISO, hour, 'bucket') ?? 0);
+  const freezing = pick('freezing_level_height');
 
   return {
     tempC,
     feelsC: windKmh === null ? tempC : windChillC(tempC, windKmh),
     precipMm,
     snowCm,
-    rainMm: Math.max(0, precipMm - snowCm / SNOW_CM_PER_MM),
+    showersMm,
+    // continuous rain = total - showers - water of the snow
+    rainMm: Math.max(0, precipMm - showersMm - snowCm / SNOW_CM_PER_MM),
     cloudPct: pick('cloud_cover'),
-    cloudLow: pick('cloud_cover_low'),
-    cloudMid: pick('cloud_cover_mid'),
-    cloudHigh: pick('cloud_cover_high'),
+    code: sampleAt(near, 'weather_code', dateISO, hour, 'bucket'),
+    freezingM: freezing,
     windKmh,
     gustKmh: pick('wind_gusts_10m'),
     windDirDeg
@@ -360,11 +376,96 @@ export function buildTripHours(profile, timeline, stageDates, samples, seriesLis
       toAbs: night[night.length - 1].absHour + 1,
       minTempC: Math.min(...night.map(h => h.weather.tempC)),
       maxGustKmh: Math.max(...night.map(h => h.weather.gustKmh ?? 0)),
-      rainMm: night.reduce((s, h) => s + h.weather.rainMm, 0),
+      rainMm: night.reduce((s, h) => s + h.weather.rainMm + h.weather.showersMm, 0),
       snowCm: night.reduce((s, h) => s + h.weather.snowCm, 0)
     });
   }
   return { hours, nights };
+}
+
+// -----------------------------------------------------------------------------------------
+// Coupe verticale des nuages : quelques positions (départ, bivouacs, arrivée), dates du séjour
+// -----------------------------------------------------------------------------------------
+
+/** Positions du profil nuageux : départ, fins d'étape (bivouacs) et arrivée (≤ MAX_CLOUD_POSITIONS). */
+export function pickCloudPositions(samples, max = MAX_CLOUD_POSITIONS) {
+  if (!samples?.length) return [];
+  const keep = [samples[0]];
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].day !== samples[i - 1].day) keep.push(samples[i - 1]);
+  }
+  keep.push(samples[samples.length - 1]);
+  const uniq = keep.filter((s, i) => i === 0 || s.km !== keep[i - 1].km);
+  if (uniq.length <= max) return uniq;
+  const step = (uniq.length - 1) / (max - 1);
+  return Array.from({ length: max }, (_, i) => uniq[Math.round(i * step)]);
+}
+
+/** Requête des niveaux de pression, limitée aux dates du séjour (coût Open-Meteo réduit). */
+export function buildCloudProfileUrl(positions, startDateISO, endDateISO) {
+  const p = new URLSearchParams();
+  p.set('latitude', positions.map(x => String(Number(x.lat.toFixed(4)))).join(','));
+  p.set('longitude', positions.map(x => String(Number(x.lon.toFixed(4)))).join(','));
+  p.set('hourly', CLOUD_LEVEL_VARS.join(','));
+  p.set('timezone', 'auto');
+  p.set('start_date', startDateISO);
+  p.set('end_date', endDateISO);
+  return `${OPEN_METEO_ENDPOINT}?${p.toString().replace(/%2C/g, ',')}`;
+}
+
+/** Index d'un profil nuageux : { idx: Map('YYYY-MM-DDTHH' -> i), levels: number[][] (niveau -> série) }. */
+export function indexCloudProfile(payload) {
+  const h = payload?.hourly;
+  if (!h || !Array.isArray(h.time)) return null;
+  const levels = CLOUD_LEVEL_VARS.map(v => (Array.isArray(h[v]) ? h[v] : null));
+  if (levels.every(l => l === null)) return null;
+  const idx = new Map();
+  h.time.forEach((t, i) => idx.set(String(t).slice(0, 13), i));
+  return { idx, levels };
+}
+
+/**
+ * Nébulosité (%) de chaque niveau au km `km` et à l'heure `hour` du jour `dateISO` :
+ * interpolée entre les deux positions encadrantes et entre deux heures. null = pas de données.
+ */
+export function cloudColumnAt(positions, profiles, km, dateISO, hour) {
+  if (!positions?.length || !profiles?.length) return null;
+  let i = 0;
+  while (i < positions.length - 1 && positions[i + 1].km < km) i++;
+  const j = Math.min(i + 1, positions.length - 1);
+  const a = positions[i];
+  const b = positions[j];
+  const t = b.km > a.km ? Math.max(0, Math.min(1, (km - a.km) / (b.km - a.km))) : 0;
+  const at = (prof, lvl) => {
+    if (!prof?.levels[lvl]) return null;
+    const h0 = Math.floor(hour);
+    const i0 = prof.idx.get(hourKey(dateISO, h0));
+    if (i0 === undefined) return null;
+    const i1 = prof.idx.get(hourKey(dateISO, h0 + 1));
+    const v0 = prof.levels[lvl][i0];
+    const v1 = i1 === undefined ? v0 : prof.levels[lvl][i1];
+    if (!Number.isFinite(v0)) return null;
+    return Number.isFinite(v1) ? v0 + (v1 - v0) * (hour - h0) : v0;
+  };
+  const col = CLOUD_LEVELS.map((_, lvl) => lerp(at(profiles[i], lvl), at(profiles[j], lvl), t));
+  return col.some(v => v !== null) ? col.map(v => v ?? 0) : null;
+}
+
+const WMO_LABELS = [
+  [0, 'ciel clair'], [1, 'peu nuageux'], [2, 'partiellement nuageux'], [3, 'couvert'],
+  [45, 'brouillard'], [48, 'brouillard givrant'], [51, 'bruine faible'], [53, 'bruine'],
+  [55, 'bruine forte'], [56, 'bruine verglaçante'], [57, 'bruine verglaçante'], [61, 'pluie faible'],
+  [63, 'pluie'], [65, 'pluie forte'], [66, 'pluie verglaçante'], [67, 'pluie verglaçante'],
+  [71, 'neige faible'], [73, 'neige'], [75, 'neige forte'], [77, 'neige roulée'],
+  [80, 'averses faibles'], [81, 'averses'], [82, 'averses violentes'], [85, 'averses de neige'],
+  [86, 'fortes averses de neige'], [95, 'orage'], [96, 'orage avec grêle'], [99, 'orage avec grêle']
+];
+
+/** Libellé français d'un code temps WMO (Open-Meteo `weather_code`). */
+export function weatherCodeLabel(code) {
+  if (!Number.isFinite(code)) return '';
+  const hit = WMO_LABELS.find(([c]) => c === Math.round(code));
+  return hit ? hit[1] : '';
 }
 
 /** Heure absolue (heures depuis minuit du J1) d'un instant (jour d'étape, heure du jour). */
@@ -393,6 +494,8 @@ export function formatPointWeather(w, { clock = '', alt = null } = {}) {
   let t = `${fr1(w.tempC)} °C`;
   if (Number.isFinite(w.feelsC) && w.tempC - w.feelsC >= 2) t += ` (ress. ${Math.round(w.feelsC)})`;
   parts.push(t);
+  const label = weatherCodeLabel(w.code);
+  if (label) parts.push(label);
   if (Number.isFinite(w.cloudPct)) parts.push(`nuages ${Math.round(w.cloudPct)} %`);
   if (Number.isFinite(w.windKmh)) {
     let wind = `vent ${windDirLabel(w.windDirDeg)} ${Math.round(w.windKmh)} km/h`;
@@ -400,7 +503,9 @@ export function formatPointWeather(w, { clock = '', alt = null } = {}) {
     parts.push(wind);
   }
   if (w.rainMm > 0.05) parts.push(`pluie ${fr1(w.rainMm)} mm/h`);
+  if (w.showersMm > 0.05) parts.push(`averses ${fr1(w.showersMm)} mm/h`);
   if (w.snowCm > 0.05) parts.push(`neige ${fr1(w.snowCm)} cm/h`);
-  if (!(w.rainMm > 0.05) && !(w.snowCm > 0.05)) parts.push('sec');
+  if (!(w.rainMm > 0.05) && !(w.snowCm > 0.05) && !(w.showersMm > 0.05)) parts.push('sec');
+  if (Number.isFinite(w.freezingM)) parts.push(`iso 0° ${Math.round(w.freezingM / 10) * 10} m`);
   return parts.join(' · ');
 }
