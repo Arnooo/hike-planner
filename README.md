@@ -17,6 +17,15 @@ Outil générique de planification de randonnées multi-jours, servi sous
   de gris), relief sous le randonneur, **isotherme 0 °C**, précipitations pluie / averses / neige
   (0-5 mm/h) avec symboles ✱ neige, × neige roulée, ⚡ orage, température lissée et ressenti,
   minimum de la nuit au bivouac, ligne « maintenant » ; survol = météo exacte et marqueur carte.
+- **Modifier le tracé au doigt** (« ✏️ Modifier le tracé », pensé pour l'écran tactile) : glisser
+  un point de contrôle re-route les deux tronçons voisins sur les sentiers (BRouter → IGN piéton →
+  ligne droite en orange avec altitudes IGN) ; toucher le tracé ajoute un point de passage ; toucher
+  un point ouvre un menu « Bivouac ici » (+1 jour, 14 max) / « Simple point de passage » /
+  « Supprimer » ; annuler / rétablir, stats en direct. « Terminer » met à jour étapes, bivouacs,
+  profil, météogramme (un seul appel météo) et GPX ; une rando du profil se met à jour sur place
+  (ou « Enregistrer une copie »), une rando du catalogue / d'une recherche devient une nouvelle rando
+  du profil. Les points de contrôle sont enregistrés (`controlPoints`) pour les éditions suivantes ;
+  quitter sans enregistrer demande confirmation.
 - **Calques météo** : radar des précipitations en direct (RainViewer, animation 2 h) et
   prévision des précipitations Open-Meteo à l'heure choisie (◀ ▶, lecture sur les heures de la rando).
 
@@ -34,7 +43,9 @@ hike-planner/
 │       ├── api.js            # Client de l'API (./api/), géocodage IGN
 │       ├── hikes.js          # Modèle « randonnée » N jours (document ⇄ vue)
 │       ├── loops.js          # Catalogue intégré (6 boucles autour de Pertuis)
-│       ├── routing.js        # Routage BRouter → IGN BD TOPO + RGE Alti (sans DOM)
+│       ├── routing.js        # Routage BRouter → IGN BD TOPO + RGE Alti, tronçon routeBetween (sans DOM)
+│       ├── trackedit.js      # Modèle d'édition du tracé : points de contrôle, tronçons, annuler/rétablir
+│       ├── editor.js         # Éditeur tactile Leaflet (glisser, toucher le tracé, menu d'un point)
 │       ├── geo.js            # Géométrie, stats, profil SVG, GPX 1.1
 │       ├── dates.js          # Dates J1..JN (Europe/Paris, horizon 16 jours)
 │       ├── weather.js        # Open-Meteo : parsing et fenêtre de prévision (16 jours)

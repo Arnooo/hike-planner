@@ -81,6 +81,10 @@ def validate_password(password: str) -> str:
     return password
 
 
+MAX_CONTROL_POINTS = 300
+CONTROL_POINT_KINDS = frozenset({"start", "via", "bivouac", "end"})
+
+
 def validate_hike(data: Any) -> dict[str, Any]:
     """Structural check of a hike document (the frontend owns the richer schema)."""
     if not isinstance(data, dict):
@@ -103,6 +107,23 @@ def validate_hike(data: Any) -> dict[str, Any]:
                 or not (-90 <= p[0] <= 90 and -180 <= p[1] <= 180)
             ):
                 raise ValidationError("Randonnée : points [lat, lon, alt] invalides.")
+    control = data.get("controlPoints")
+    if control is not None:
+        if not isinstance(control, list) or len(control) > MAX_CONTROL_POINTS:
+            raise ValidationError(
+                f"Randonnée : {MAX_CONTROL_POINTS} points de contrôle maximum."
+            )
+        for cp in control:
+            if (
+                not isinstance(cp, dict)
+                or cp.get("kind") not in CONTROL_POINT_KINDS
+                or not all(
+                    isinstance(cp.get(k), int | float) and not isinstance(cp.get(k), bool)
+                    for k in ("lat", "lon")
+                )
+                or not (-90 <= cp["lat"] <= 90 and -180 <= cp["lon"] <= 180)
+            ):
+                raise ValidationError("Randonnée : points de contrôle invalides.")
     if len(json.dumps(data)) > MAX_HIKE_BYTES:
         raise ValidationError("Randonnée trop volumineuse.")
     return data

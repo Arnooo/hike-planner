@@ -29,6 +29,7 @@ No npm packages, Playwright, or Puppeteer binaries are installed or required. Al
 | F12 | Trip Meteogram (Tier 6; daily cards removed, Tiers 1-5 assert the meteogram: `.mg-temp/.mg-rain/.mg-snow[data-abs]/.mg-barb/.mg-walk[data-day]/.mg-note/.mg-bivouac`, per-day `data-weather-days`; BRouter mock echoes the requested waypoints so each loop keeps its own track) | Single combined Open-Meteo call (reference + ≤ 16 track samples, `elevation` per position), rain/snow bars, temperature curve, wind arrows, bivouac nights, DIN 33466 stage durations, exact point weather on hover, start hour / pace settings persisted |
 | F14 | Mobile Layout (T6-05) | App height = visible height (`--app-h` from `visualViewport`), hourly chart fully visible on a 390x664 phone, « Agrandir » doubles the chart, 375x560 touch scrolling (panel + drawer down to GPX), landscape 844x390 keeps the map |
 | F15 | Meteogram v2 (T6-06) | Separate cloud-section request (14 pressure levels, trip dates only, key positions), cloud image painted low / clear high, iso 0 °C, terrain, feels-like, WMO-code icons, ✱ marks, day names, legend; track-call counters ignore the cloud request |
+| F16 | Touch Track Editing (Tier 7, 390x844 touch via `Input.dispatchTouchEvent`) | T7-01: enter edit (drawer closed, toolbar), drag an isolated via point → 2 BRouter calls with the new position, live stats, undo/redo, tap on the track → +1 point (no routing), point menu « Bivouac ici » → 4 days, Terminer → 4 stages / 4 weather days / exactly 1 track-weather call, GPX with 4 `<trkseg>`, leave-without-saving confirm (refuse keeps, accept restores), abandon restores. T7-02: edited catalogue loop → new profile hike « (modifiée) » and catalogue restored, edited profile hike → update in place (still 1 hike), « Enregistrer une copie » → 2 hikes, reload in a new browser → edited distance + same control points |
 | F13 | Weather Map Layers (Tier 6: live radar frame + animation button, precipitation forecast image at the chosen hour, ◀ ▶ stepping) | Overlays in the layer control, timeline click → Open-Meteo forecast grid (35 cells) at that hour/date, RainViewer radar tiles |
 
 ---
@@ -81,6 +82,8 @@ Implemented in `tests/e2e/cdp_helper.py` using `http.server.ThreadingHTTPServer`
 | **Tier 3** | Cross-Feature Pairwise Interactions (`T3-01` – `T3-06`) | 6 | 100% pass (`6/6`) |
 | **Tier 4** | Real-World Headless Chromium User Scenarios (`T4-01` – `T4-05`, desktop `1440x900` + mobile `390x844` touch, live Open-Meteo + degraded network + horizon boundaries) | 5 | 100% pass (`5/5`) |
 | **Tier 5** | Adversarial Hardening (`T5-01` – `T5-05`: retry recovery, cleared date input, corrupted `sessionStorage`, collapsed asymmetric `--weather-cols`, `weatherInFlight` dedup + `#mobile-date-btn` + `#ign-modal-close-x` + `Plan IGN v2`/`IGN Satellite` + global popup CTA) | 5 | 100% pass (`5/5`), 0 uncaught JS errors |
+| **Tier 6** | Accounts, search, meteogram, weather layers, mobile layout (`T6-01` – `T6-06`, embedded API backend) | 6 | 100% pass |
+| **Tier 7** | Touch track editing on a phone (`T7-01` – `T7-02`) | 2 | 100% pass, 0 uncaught JS errors |
 
 ---
 

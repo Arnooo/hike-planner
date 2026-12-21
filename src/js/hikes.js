@@ -115,6 +115,7 @@ export function hikeDocToLoop(doc, id) {
       staticPoints: st.points,
       waypoints: [st.points[0], st.points[st.points.length - 1]].map(p => [p[0], p[1]])
     })),
+    controlPoints: Array.isArray(doc.controlPoints) ? doc.controlPoints : null,
     doc
   };
 }

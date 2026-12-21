@@ -1,5 +1,7 @@
 import { PERTUIS_COORDS, LOOPS } from './loops.js';
-import { fetchWithTimeout, routeSegmentBRouter, routeSegmentIGN } from './routing.js';
+import { fetchWithTimeout, routeSegmentBRouter, routeSegmentIGN, routeBetween } from './routing.js';
+import { initFromRouted, toStages, dayCount as editDayCount } from './trackedit.js';
+import { createTrackEditor } from './editor.js';
 import {
   dayColor,
   PROFILE_PADDING,
@@ -923,6 +925,7 @@ function setLoader(visible, text = 'Calcul sur sentiers réels...') {
 }
 
 async function selectView(viewId) {
+  if (!confirmLeaveEdits(viewId)) return;
   const seq = ++viewSeq;
   currentView = viewId;
   currentRoutedData = null;
@@ -1404,6 +1407,37 @@ function findSavedIdForLoop(loop) {
 }
 
 function renderHikeActions(loop) {
+  return `${renderEditActions(loop)}${renderSaveActions(loop)}`;
+}
+
+function renderEditActions(loop) {
+  const editBtn = `
+    <button type="button" data-action="edit-track" data-view-id="${escHtml(loop.id)}"
+      class="w-full bg-white hover:bg-slate-50 text-slate-800 font-semibold text-xs py-2 rounded-xl border border-slate-300 shadow-sm transition mb-2">
+      ✏️ Modifier le tracé
+    </button>`;
+  if (!loop.editedUnsaved) return editBtn;
+  const saveLine = !accountState.apiAvailable
+    ? ''
+    : !accountState.user
+      ? `<button type="button" data-action="open-login" class="edit-save-btn bg-white text-emerald-800 border border-emerald-200">Connexion pour enregistrer</button>`
+      : loop.savedId
+        ? `<button type="button" data-action="save-hike" data-view-id="${escHtml(loop.id)}" class="edit-save-btn bg-amber-500 text-white">Enregistrer les modifications</button>
+           <button type="button" data-action="save-hike-copy" data-view-id="${escHtml(loop.id)}" class="edit-save-btn bg-white text-slate-800 border border-slate-300">Enregistrer une copie</button>`
+        : `<button type="button" data-action="save-hike" data-view-id="${escHtml(loop.id)}" class="edit-save-btn bg-amber-500 text-white">Enregistrer la rando modifiée</button>`;
+  return `
+    <div id="edit-unsaved" class="bg-amber-50 border border-amber-200 rounded-xl p-2.5 mb-2 text-[11px] text-amber-950 space-y-2">
+      <div><strong>Tracé modifié</strong> — non enregistré.</div>
+      <div class="flex flex-wrap gap-1.5">
+        ${saveLine}
+        <button type="button" data-action="discard-edits" data-view-id="${escHtml(loop.id)}" class="edit-save-btn bg-white text-rose-700 border border-rose-200">Annuler les modifications</button>
+      </div>
+    </div>
+    ${editBtn}`;
+}
+
+function renderSaveActions(loop) {
+  if (loop.editedUnsaved) return '';
   if (!accountState.apiAvailable) return '';
   if (!accountState.user) {
     return `
@@ -1444,9 +1478,10 @@ function renderSearchInsights(loop) {
     </div>`;
 }
 
-async function saveCurrentHike(viewId) {
+async function saveCurrentHike(viewId, { copy = false } = {}) {
   const loop = getLoopById(viewId);
-  if (!loop || !currentRoutedData || currentView !== viewId) return;
+  if (!loop || !currentRoutedData || currentView !== viewId || editSession) return;
+  if (loop.editedUnsaved) return saveEditedHike(loop, { copy });
   const doc = loop.doc
     ? { ...loop.doc, title: loop.title }
     : loopToHikeDoc(loop, currentRoutedData);
@@ -1484,6 +1519,194 @@ function rerenderDetailActions(loop) {
   const holder = document.getElementById('hike-actions');
   if (holder) holder.innerHTML = renderHikeActions(loop);
 }
+
+// ---- Édition du tracé au doigt -------------------------------------------------
+// Les points de contrôle se glissent, le tracé se touche pour ajouter un point ; les
+// tronçons modifiés sont re-routés sur les sentiers (routeBetween). « Terminer » garde le
+// tracé modifié (non enregistré) ; la sauvegarde met à jour la rando du profil ou en crée une.
+let editSession = null; // { loop, editor, titles, routed }
+const EDIT_SOURCE_CLS = 'bg-amber-100 text-amber-800 border-amber-200';
+const editToolbar = document.getElementById('edit-toolbar');
+const isSmallScreen = () => window.matchMedia('(max-width: 767px), (max-height: 560px)').matches;
+
+function round5(v) {
+  return Math.round(v * 1e5) / 1e5;
+}
+
+function routedFromEditState(loop, state, titles) {
+  const useTitles = editDayCount(state) === titles.length ? titles : [];
+  return finalizeRoutedLoop({ ...loop, bivouacs: [] }, toStages(state, useTitles), 'Tracé modifié', EDIT_SOURCE_CLS);
+}
+
+function enterEditMode(viewId) {
+  if (editSession) return;
+  const loop = getLoopById(viewId);
+  if (!loop || currentView !== viewId || !currentRoutedData) return;
+  if (!loop.editedUnsaved) {
+    // référence pour « Annuler les modifications » : le tracé tel qu'enregistré / calculé
+    loop.originalRouted = currentRoutedData;
+    loop.savedControlPoints = loop.controlPoints || loop.doc?.controlPoints || null;
+  }
+  const state = initFromRouted(currentRoutedData, loop.controlPoints || loop.doc?.controlPoints || null);
+  activeLayerGroup.clearLayers();
+  activeBivouacMarkers = {};
+  map.closePopup();
+  if (map.hasLayer(hoverMarker)) map.removeLayer(hoverMarker);
+  closeMobileSidebar();
+  if (isSmallScreen() && !isElevationCollapsed) toggleElevationPanel();
+  document.body.classList.add('editing-track');
+  editToolbar.classList.remove('hidden');
+  editSession = { loop, titles: currentRoutedData.stages.map(s => s.title), routed: currentRoutedData, editor: null };
+  editSession.editor = createTrackEditor({
+    L,
+    map,
+    parentLayer: activeLayerGroup,
+    initialState: state,
+    routeFn: routeBetween,
+    onChange: onEditChange,
+    onBusy: busy => document.getElementById('edit-busy').classList.toggle('hidden', !busy),
+    toast: showToast
+  });
+  updateEditToolbar(state, false);
+  showToast('Glissez un point · touchez le tracé pour en ajouter un');
+}
+
+function onEditChange(state, { pending }) {
+  if (!editSession) return;
+  if (!pending) {
+    const routed = routedFromEditState(editSession.loop, state, editSession.titles);
+    editSession.routed = routed;
+    currentRoutedData = routed;
+    lastProfileLayout = null;
+    if (!isElevationCollapsed) renderElevationProfile(routed);
+  }
+  updateEditToolbar(state, pending);
+}
+
+function updateEditToolbar(state, pending) {
+  if (!editSession) return;
+  const st = editSession.routed.stats;
+  const days = editDayCount(state);
+  document.getElementById('edit-stats').textContent = pending
+    ? `Calcul du tracé… · ${days} j`
+    : `${st.distanceKm.toFixed(1).replace('.', ',')} km · +${Math.round(st.dPlus).toLocaleString('fr-FR')} m · ${days} j`;
+  const ed = editSession.editor;
+  document.getElementById('edit-undo').disabled = !ed?.canUndo();
+  document.getElementById('edit-redo').disabled = !ed?.canRedo();
+}
+
+function exitEditUI() {
+  if (!editSession) return;
+  editSession.editor?.destroy();
+  editSession = null;
+  document.body.classList.remove('editing-track');
+  editToolbar.classList.add('hidden');
+  document.getElementById('edit-busy').classList.add('hidden');
+}
+
+async function finishEdit() {
+  const s = editSession;
+  if (!s) return;
+  if (s.editor.isBusy()) {
+    showToast('Calcul du tracé en cours…');
+    await s.editor.whenIdle();
+    if (editSession !== s) return;
+  }
+  const state = s.editor.state();
+  const loop = s.loop;
+  if (s.editor.canUndo() && !state.segments.some(seg => seg.source === 'pending')) {
+    const routed = routedFromEditState(loop, state, s.titles);
+    loop.controlPoints = state.controlPoints.map(c => ({ lat: round5(c.lat), lon: round5(c.lon), kind: c.kind }));
+    loop.editedUnsaved = true;
+    routeCache.set(loop.id, routed);
+  }
+  exitEditUI();
+  await renderSingleLoop(loop, ++viewSeq);
+  if (loop.editedUnsaved) showToast('Tracé modifié — pensez à l’enregistrer');
+}
+
+async function abandonEdit() {
+  const s = editSession;
+  if (!s) return;
+  if (s.editor.canUndo() && !window.confirm('Abandonner les modifications en cours ?')) return;
+  exitEditUI();
+  await renderSingleLoop(s.loop, ++viewSeq);
+}
+
+/** Revient au tracé enregistré / d'origine (oublie les modifications non enregistrées). */
+function discardEdits(loop) {
+  if (!loop.editedUnsaved) return;
+  if (loop.originalRouted) routeCache.set(loop.id, loop.originalRouted);
+  else routeCache.delete(loop.id);
+  loop.controlPoints = loop.savedControlPoints || null;
+  loop.editedUnsaved = false;
+}
+
+/** Confirmation avant de quitter une rando dont le tracé modifié n'est pas enregistré. */
+function confirmLeaveEdits(viewId) {
+  const cur = getLoopById(currentView);
+  const unsaved = !!editSession || !!cur?.editedUnsaved;
+  if (!unsaved || (viewId === currentView && !editSession)) return true;
+  if (!window.confirm('Le tracé modifié n’est pas enregistré. Abandonner les modifications ?')) return false;
+  exitEditUI();
+  if (cur) discardEdits(cur);
+  return true;
+}
+
+window.addEventListener('beforeunload', e => {
+  const cur = getLoopById(currentView);
+  if (editSession || cur?.editedUnsaved) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function saveEditedHike(loop, { copy = false } = {}) {
+  if (!accountState.user) return openAuthModal();
+  const routed = currentRoutedData;
+  const fresh = loopToHikeDoc(loop, routed);
+  const base = loop.doc ? { ...loop.doc } : fresh;
+  delete base.id;
+  const doc = {
+    ...base,
+    stages: fresh.stages,
+    stats: fresh.stats,
+    summit: fresh.summit,
+    bivouacs: fresh.bivouacs,
+    controlPoints: loop.controlPoints,
+    source: {
+      type: 'edited',
+      label: 'Tracé modifié',
+      cls: EDIT_SOURCE_CLS,
+      ...(base.source?.catalogueId ? { catalogueId: base.source.catalogueId } : {})
+    }
+  };
+  try {
+    if (loop.savedId && !copy) {
+      await API.updateHike(loop.savedId, doc);
+      loop.doc = { ...doc, id: loop.savedId };
+      loop.editedUnsaved = false;
+      loop.originalRouted = routed;
+      loop.savedControlPoints = loop.controlPoints;
+      await loadSavedHikes();
+      showToast(`« ${loop.title} » mise à jour dans votre profil`);
+      return renderSingleLoop(loop, ++viewSeq);
+    }
+    const title = `${loop.title} (${copy ? 'copie' : 'modifiée'})`.slice(0, 160);
+    const saved = await API.saveHike({ ...doc, title, shortName: title });
+    discardEdits(loop); // la rando d'origine reste intacte ; la version modifiée est la nouvelle
+    await loadSavedHikes();
+    showToast(`« ${title} » enregistrée dans votre profil`);
+    await selectView(`saved:${saved.id}`);
+  } catch (err) {
+    showToast(`Enregistrement impossible : ${err.message}`);
+  }
+}
+
+document.getElementById('edit-undo').addEventListener('click', () => editSession?.editor.undo());
+document.getElementById('edit-redo').addEventListener('click', () => editSession?.editor.redo());
+document.getElementById('edit-done').addEventListener('click', finishEdit);
+document.getElementById('edit-cancel').addEventListener('click', abandonEdit);
 
 // ---- Vue « Mes randos » ----------------------------------------------------
 async function renderMineView(seq) {
@@ -2186,6 +2409,15 @@ function handleAction(actionEl) {
   else if (action === 'zoom-stage') zoomToStage(Number(actionEl.dataset.day));
   else if (action === 'focus-bivouac') focusBivouac(Number(actionEl.dataset.bivouac));
   else if (action === 'save-hike') saveCurrentHike(actionEl.dataset.viewId);
+  else if (action === 'save-hike-copy') saveCurrentHike(actionEl.dataset.viewId, { copy: true });
+  else if (action === 'edit-track') enterEditMode(actionEl.dataset.viewId);
+  else if (action === 'discard-edits') {
+    const loop = getLoopById(actionEl.dataset.viewId);
+    if (loop && window.confirm('Revenir au tracé enregistré ?')) {
+      discardEdits(loop);
+      renderSingleLoop(loop, ++viewSeq);
+    }
+  }
   else if (action === 'delete-hike') deleteSavedHike(actionEl.dataset.savedId);
   else if (action === 'open-login') openAuthModal();
   else if (action === 'logout') doLogout();
@@ -2305,6 +2537,7 @@ document.getElementById('radar-play').addEventListener('click', () => {
 // Compatibilité globale optionnelle pour inspection / débogage
 Object.assign(window, {
   selectView,
+  __trackEditor: () => editSession?.editor || null,
   openIgnKeyModal,
   closeIgnKeyModal,
   applyCustomIgnKey,

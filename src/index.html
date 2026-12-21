@@ -81,6 +81,29 @@
     /* Hauteur de l'app = hauteur réellement visible (--app-h, mesurée en JS) : sur mobile,
        100vh inclut la zone masquée par les barres du navigateur et cachait le bas. */
     #expand-panel-btn { display: none; }
+    /* Mode édition du tracé : cibles tactiles larges, pas de défilement de page sous le doigt. */
+    #edit-toolbar { bottom: calc(0.75rem + env(safe-area-inset-bottom)); max-width: calc(100% - 1rem); }
+    .edit-tool-btn { min-width: 44px; height: 40px; padding: 0 0.75rem; border-radius: 0.75rem; border: 1px solid #cbd5e1;
+      background: #fff; color: #1e293b; font-size: 15px; font-weight: 700; white-space: nowrap; touch-action: manipulation; }
+    .edit-tool-btn:disabled { opacity: 0.35; }
+    .edit-tool-primary { background: #059669; border-color: #047857; color: #fff; font-size: 13px; }
+    body.editing-track #recenter-map-btn { display: none; }
+    body.editing-track #map { touch-action: none; }
+    .edit-cp { background: transparent; border: 0; display: flex; align-items: center; justify-content: center; touch-action: none; }
+    .edit-cp-dot { display: flex; align-items: center; justify-content: center; border-radius: 9999px;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.45); pointer-events: none; }
+    .edit-cp-via { width: 16px; height: 16px; background: #fff; border: 3px solid #0f172a; }
+    .edit-cp-flag { width: 26px; height: 26px; background: #1e293b; color: #fff; font-size: 14px; border: 2px solid #fff; }
+    .edit-cp-biv { width: 28px; height: 28px; color: #fff; font-size: 14px; border: 2px solid #fff; }
+    .leaflet-dragging .edit-cp-dot { transform: scale(1.25); }
+    .edit-popup .leaflet-popup-content { margin: 8px; min-width: 170px; }
+    .edit-menu { display: flex; flex-direction: column; gap: 6px; }
+    .edit-menu-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; }
+    .edit-menu-btn { text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid #cbd5e1; background: #f8fafc;
+      font-size: 13px; font-weight: 600; color: #0f172a; }
+    .edit-menu-danger { color: #be123c; border-color: #fecdd3; background: #fff1f2; }
+    .edit-menu-hint { font-size: 12px; color: #475569; }
+    .edit-save-btn { font-weight: 600; padding: 6px 10px; border-radius: 8px; }
     #meteogram-legend { scrollbar-width: none; }
     #meteogram-legend::-webkit-scrollbar { display: none; }
     html, body { height: 100%; }
@@ -281,6 +304,20 @@
           <path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
         </svg>
         <span id="routing-loader-text">Calcul sur sentiers réels...</span>
+      </div>
+
+      <!-- Barre d'outils du mode « Modifier le tracé » -->
+      <div id="edit-toolbar" class="hidden absolute left-1/2 -translate-x-1/2 z-[1100] bg-white/95 backdrop-blur border border-slate-300 shadow-xl rounded-2xl px-2 py-1.5 flex flex-col items-center gap-1">
+        <div class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+          <span id="edit-busy" class="hidden w-3 h-3 rounded-full border-2 border-amber-500 border-t-transparent animate-spin"></span>
+          <span id="edit-stats">—</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button id="edit-undo" type="button" class="edit-tool-btn" title="Annuler" aria-label="Annuler">↶</button>
+          <button id="edit-redo" type="button" class="edit-tool-btn" title="Rétablir" aria-label="Rétablir">↷</button>
+          <button id="edit-done" type="button" class="edit-tool-btn edit-tool-primary">✓ Terminer</button>
+          <button id="edit-cancel" type="button" class="edit-tool-btn" title="Abandonner les modifications" aria-label="Abandonner">✕</button>
+        </div>
       </div>
 
       <!-- Bouton recentrer -->

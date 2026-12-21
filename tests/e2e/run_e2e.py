@@ -3,7 +3,7 @@
 Opaque-box 5-Tier E2E Test Suite for hike-planner (68 tests across Tiers 1-5).
 
 Usage:
-  python3 tests/e2e/run_e2e.py [--tier 1|2|3|4|5|all] [--filter SUBSTR]
+  python3 tests/e2e/run_e2e.py [--tier 1|2|3|4|5|6|7|all] [--filter SUBSTR]
 """
 
 from __future__ import annotations
@@ -2546,6 +2546,273 @@ def t6_06_meteogram_cloud_section_iso0_codes(srv: DualMountStaticServer) -> None
         assert_no_js_errors(cdp)
 
 
+# =========================================================================
+# TIER 7 — ÉDITION DU TRACÉ AU DOIGT (smartphone)
+# =========================================================================
+def _map_offset(cdp: ChromiumCDP) -> dict:
+    return cdp.eval_js(
+        "(() => { const r = document.getElementById('map').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()"
+    )
+
+
+def _touch_tap(cdp: ChromiumCDP, x: float, y: float) -> None:
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+    time.sleep(0.05)
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    cdp.pump_events(0.5)
+
+
+def _touch_drag(cdp: ChromiumCDP, x0: float, y0: float, dx: float, dy: float, steps: int = 14) -> None:
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x0, "y": y0}]})
+    for i in range(1, steps + 1):
+        cdp.call(
+            "Input.dispatchTouchEvent",
+            {"type": "touchMove", "touchPoints": [{"x": x0 + dx * i / steps, "y": y0 + dy * i / steps}]},
+        )
+        time.sleep(0.02)
+    cdp.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    cdp.pump_events(0.5)
+
+
+def _edit_state(cdp: ChromiumCDP) -> dict:
+    return cdp.eval_js(
+        """(() => { const e = window.__trackEditor(); if (!e) return null; const s = e.state();
+          return { cps: s.controlPoints, pending: s.segments.some(g => g.source === 'pending'), busy: e.isBusy(),
+                   markers: e.markerPositions(), stats: document.getElementById('edit-stats').textContent }; })()"""
+    )
+
+
+def _enter_edit(cdp: ChromiumCDP) -> None:
+    cdp.wait_for_js("document.querySelector('#hike-actions [data-action=\"edit-track\"]')", timeout=10)
+    cdp.eval_js("document.querySelector('#hike-actions [data-action=\"edit-track\"]').click()")
+    cdp.wait_for_js("window.__trackEditor() && document.body.classList.contains('editing-track')", timeout=5)
+    cdp.pump_events(0.8)  # fin de l'animation éventuelle de la carte
+
+
+def _isolated_via_markers(cdp: ChromiumCDP) -> list[dict]:
+    off = _map_offset(cdp)
+    ms = _edit_state(cdp)["markers"]
+    out = []
+    for m in ms:
+        if m["kind"] != "via" or not (60 < m["x"] < off["w"] - 60 and 90 < m["y"] < off["h"] - 140):
+            continue
+        if all(o is m or (o["x"] - m["x"]) ** 2 + (o["y"] - m["y"]) ** 2 > 45 ** 2 for o in ms):
+            out.append(m)
+    return out
+
+
+def _drag_first_visible_via(cdp: ChromiumCDP, dx: float = 50, dy: float = -40) -> tuple[int, dict, dict]:
+    """Glisse au doigt un point de passage isolé à l'écran ; renvoie (index, avant, après)."""
+    cand = _isolated_via_markers(cdp)
+    for _ in range(4):
+        if cand:
+            break
+        cdp.eval_js("void window.__trackEditor().zoomIn()")
+        cdp.pump_events(0.6)
+        cand = _isolated_via_markers(cdp)
+    assert cand, f"no isolated via point on screen: {_edit_state(cdp)['markers']}"
+    off = _map_offset(cdp)
+    m = cand[0]
+    before_all = _edit_state(cdp)["cps"]
+    before = dict(before_all[m["index"]])
+    _touch_drag(cdp, off["x"] + m["x"], off["y"] + m["y"], dx, dy)
+    cdp.wait_for_js(
+        "(() => { const e = window.__trackEditor(); return e && !e.isBusy() && !e.state().segments.some(g => g.source === 'pending'); })()",
+        timeout=10,
+    )
+    after = _edit_state(cdp)["cps"][m["index"]]
+    return m["index"], before, after
+
+
+def _register_fresh_user(cdp: ChromiumCDP, username: str, password: str) -> None:
+    cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+    cdp.wait_for_js("document.querySelector('#login-form [data-action=\"toggle-register\"]')", timeout=10)
+    cdp.eval_js("document.querySelector('#login-form [data-action=\"toggle-register\"]').click()")
+    cdp.eval_js(
+        "(() => { const f = document.getElementById('login-form');"
+        f" f.username.value = {json.dumps(username)}; f.password.value = {json.dumps(password)};"
+        " f.display_name.value = 'Éditeur'; f.requestSubmit(); })()"
+    )
+    cdp.wait_for_js("document.getElementById('saved-hikes-list') !== null", timeout=10)
+
+
+def t7_01_mobile_touch_edit_drag_insert_bivouac_undo(srv: DualMountStaticServer) -> None:
+    """Téléphone tactile : glisser un point (re-routage BRouter), toucher le tracé (+1 point),
+    « Bivouac ici » (+1 jour), annuler / rétablir, Terminer (1 appel météo), GPX modifié, garde-fou."""
+    today_iso = today_paris_iso()
+    om_urls: list[str] = []
+    br_urls: list[str] = []
+    with ChromiumCDP(viewport_width=390, viewport_height=844, mobile=True) as cdp:
+        cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        setup_standard_mocks(cdp, today_iso, open_meteo_urls=om_urls, brouter_urls=br_urls)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.wait_for_js("document.getElementById('weather-band')?.dataset.weatherDays === '1:ok 2:ok 3:ok'", timeout=15)
+        _enter_edit(cdp)
+        ui = cdp.eval_js(
+            """(() => ({ drawerClosed: document.getElementById('sidebar').classList.contains('-translate-x-full'),
+              toolbar: !document.getElementById('edit-toolbar').classList.contains('hidden'),
+              undoDisabled: document.getElementById('edit-undo').disabled }))()"""
+        )
+        assert ui == {"drawerClosed": True, "toolbar": True, "undoDisabled": True}, ui
+        st0 = _edit_state(cdp)
+        kinds = [c["kind"] for c in st0["cps"]]
+        assert kinds[0] == "start" and kinds[-1] == "end" and kinds.count("bivouac") == 2, kinds
+        assert st0["stats"].endswith("3 j"), st0["stats"]
+        assert not br_urls, "no routing before the first change"
+
+        # 1) glisser un point au doigt -> les deux tronçons voisins sont re-routés
+        idx, before, after = _drag_first_visible_via(cdp)
+        assert abs(after["lat"] - before["lat"]) + abs(after["lon"] - before["lon"]) > 1e-4, (before, after)
+        assert len(br_urls) == 2, f"2 neighbour segments routed, got {len(br_urls)}"
+        assert any(f"{after['lon']:.5f},{after['lat']:.5f}" in u for u in br_urls), (after, br_urls)
+        st1 = _edit_state(cdp)
+        assert st1["stats"] != st0["stats"], "live stats follow the edit"
+        # 2) annuler / rétablir
+        cdp.eval_js("document.getElementById('edit-undo').click()")
+        cdp.pump_events(0.3)
+        assert _edit_state(cdp)["cps"][idx] == before
+        cdp.eval_js("document.getElementById('edit-redo').click()")
+        cdp.pump_events(0.3)
+        assert _edit_state(cdp)["cps"][idx] == after
+        # 3) toucher le tracé -> +1 point de passage (sans routage)
+        n_before, n_routes = len(_edit_state(cdp)["cps"]), len(br_urls)
+        off = _map_offset(cdp)
+        seg = None
+        for k in range(n_before - 1):
+            pt = cdp.eval_js(f"window.__trackEditor().segmentScreenPoint({k})")
+            if pt and 40 < pt["x"] < off["w"] - 40 and 90 < pt["y"] < off["h"] - 140:
+                seg = (k, pt)
+                break
+        assert seg, "no track segment on screen"
+        _touch_tap(cdp, off["x"] + seg[1]["x"], off["y"] + seg[1]["y"])
+        st3 = _edit_state(cdp)
+        assert len(st3["cps"]) == n_before + 1, f"tap on track must add a point: {n_before} -> {len(st3['cps'])}"
+        new_idx = seg[0] + 1
+        assert st3["cps"][new_idx]["kind"] == "via" and len(br_urls) == n_routes
+        # 4) toucher le nouveau point -> menu -> « Bivouac ici » = 4 jours
+        m = next(x for x in st3["markers"] if x["index"] == new_idx)
+        _touch_tap(cdp, off["x"] + m["x"], off["y"] + m["y"])
+        cdp.wait_for_js("document.querySelector('.edit-popup [data-edit-act=\"bivouac\"]')", timeout=5)
+        cdp.eval_js("document.querySelector('.edit-popup [data-edit-act=\"bivouac\"]').click()")
+        cdp.pump_events(0.3)
+        st4 = _edit_state(cdp)
+        assert st4["cps"][new_idx]["kind"] == "bivouac" and st4["stats"].endswith("4 j"), st4["stats"]
+        assert cdp.eval_js("document.documentElement.scrollWidth") <= 390, "horizontal overflow"
+
+        # 5) Terminer -> vue détail sur 4 jours, météo recalculée une seule fois
+        n_om = len(om_urls)
+        cdp.eval_js("document.getElementById('edit-done').click()")
+        cdp.wait_for_js("document.querySelectorAll('#sidebar-content [data-action=\"zoom-stage\"]').length === 4", timeout=10)
+        cdp.wait_for_js("(document.getElementById('weather-band')?.dataset.weatherDays || '').split(' ').filter(Boolean).length === 4", timeout=15)
+        cdp.pump_events(0.8)
+        assert len(om_urls) == n_om + 1, f"exactly one track-weather call after Terminer: {len(om_urls) - n_om}"
+        detail = cdp.eval_js(
+            """(() => ({ badge: document.getElementById('sidebar-content').textContent.includes('Tracé modifié'),
+              unsaved: !!document.getElementById('edit-unsaved'), editing: document.body.classList.contains('editing-track'),
+              bivouacs: document.querySelectorAll('#sidebar-content [data-action="focus-bivouac"]').length }))()"""
+        )
+        assert detail == {"badge": True, "unsaved": True, "editing": False, "bivouacs": 3}, detail
+        # 6) le GPX exporte le tracé modifié (4 jours)
+        cdp.eval_js("document.getElementById('download-gpx-btn').click()")
+        gpx_path = wait_for_download(cdp.download_dir, "boucle_lure_sentiers_reels.gpx")
+        verify_gpx_file(gpx_path, min_wpt=4, expected_trkseg=4)
+        # 7) garde-fou : quitter sans enregistrer demande confirmation
+        cdp.eval_js("window.__confirms = []; window.confirm = (m) => { window.__confirms.push(m); return false; }")
+        cdp.eval_js("selectView('all')")
+        cdp.pump_events(0.3)
+        assert cdp.eval_js("window.__confirms.length") == 1
+        assert cdp.eval_js("!!document.getElementById('edit-unsaved')"), "refused confirm keeps the edited hike"
+        cdp.eval_js("window.confirm = () => true")
+        cdp.eval_js("selectView('all')")
+        cdp.pump_events(0.5)
+        cdp.eval_js("selectView('lure')")
+        cdp.wait_for_js("document.querySelectorAll('#sidebar-content [data-action=\"zoom-stage\"]').length === 3", timeout=10)
+        assert not cdp.eval_js("!!document.getElementById('edit-unsaved')"), "discarded edits restore the original"
+        # 8) abandon en cours d'édition = tracé d'origine
+        _enter_edit(cdp)
+        _drag_first_visible_via(cdp)
+        cdp.eval_js("document.getElementById('edit-cancel').click()")
+        cdp.wait_for_js("!document.body.classList.contains('editing-track')", timeout=5)
+        cdp.wait_for_js("document.querySelectorAll('#sidebar-content [data-action=\"zoom-stage\"]').length === 3", timeout=10)
+        assert not cdp.eval_js("!!document.getElementById('edit-unsaved')")
+        assert_no_js_errors(cdp)
+
+
+def t7_02_save_edited_hike_update_and_copy(srv: DualMountStaticServer) -> None:
+    """Catalogue modifié -> nouvelle rando du profil ; rando du profil modifiée -> mise à jour sur place
+    (points de contrôle conservés) ; « Enregistrer une copie » -> 2e rando."""
+    today_iso = today_paris_iso()
+    user, password = "edit-user", "edit-password-123"
+    with ChromiumCDP(viewport_width=390, viewport_height=844, mobile=True) as cdp:
+        cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        _register_fresh_user(cdp, user, password)
+        cdp.eval_js("selectView('lure')")
+        wait_lure_ready(cdp)
+        _enter_edit(cdp)
+        _drag_first_visible_via(cdp)
+        cdp.eval_js("document.getElementById('edit-done').click()")
+        cdp.wait_for_js("document.querySelector('#edit-unsaved [data-action=\"save-hike\"]')", timeout=10)
+        dist_edited = cdp.eval_js("document.getElementById('sidebar-content').textContent.match(/Distance réelle\\s*([0-9.]+) km/)[1]")
+        cdp.eval_js("document.querySelector('#edit-unsaved [data-action=\"save-hike\"]').click()")
+        cdp.wait_for_js("String(window.__trackEditor === undefined ? '' : document.querySelector('#sidebar-content h2')?.textContent).includes('(modifiée)')", timeout=15)
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Enregistrée dans le profil')", timeout=10)
+        saved_dist = cdp.eval_js("document.getElementById('sidebar-content').textContent.match(/Distance réelle\\s*([0-9.]+) km/)[1]")
+        assert saved_dist == dist_edited, (saved_dist, dist_edited)
+        # le catalogue garde le tracé d'origine
+        orig = cdp.eval_js(
+            "(async () => { await selectView('lure'); return document.getElementById('sidebar-content').textContent.match(/Distance réelle\\s*([0-9.]+) km/)[1]; })()"
+        )
+        assert orig != dist_edited, f"catalogue loop must be restored: {orig} vs {dist_edited} saved={saved_dist}"
+        # rouvrir la rando enregistrée, la modifier et mettre à jour sur place (PUT)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.saved-hike-card').length === 1", timeout=10)
+        cdp.eval_js("document.querySelector('.saved-hike-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Enregistrée dans le profil')", timeout=15)
+        _enter_edit(cdp)
+        n_cps = len(_edit_state(cdp)["cps"])
+        _drag_first_visible_via(cdp, dx=-45, dy=35)
+        cdp.eval_js("document.getElementById('edit-done').click()")
+        cdp.wait_for_js("document.querySelector('#edit-unsaved [data-action=\"save-hike-copy\"]')", timeout=10)
+        dist_v2 = cdp.eval_js("document.getElementById('sidebar-content').textContent.match(/Distance réelle\\s*([0-9.]+) km/)[1]")
+        cdp.eval_js("document.querySelector('#edit-unsaved [data-action=\"save-hike\"]').click()")
+        cdp.wait_for_js("!document.getElementById('edit-unsaved') && document.getElementById('sidebar-content').textContent.includes('Enregistrée dans le profil')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.saved-hike-card').length === 1", timeout=10)
+        # copie (POST)
+        cdp.eval_js("document.querySelector('.saved-hike-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Enregistrée dans le profil')", timeout=15)
+        _enter_edit(cdp)
+        _drag_first_visible_via(cdp, dx=30, dy=30)
+        cdp.eval_js("document.getElementById('edit-done').click()")
+        cdp.wait_for_js("document.querySelector('#edit-unsaved [data-action=\"save-hike-copy\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('#edit-unsaved [data-action=\"save-hike-copy\"]').click()")
+        cdp.wait_for_js("(document.querySelector('#sidebar-content h2')?.textContent || '').includes('(copie)')", timeout=15)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.saved-hike-card').length === 2", timeout=10)
+        assert_no_js_errors(cdp)
+
+    # Nouveau navigateur : la mise à jour est stockée côté serveur, avec ses points de contrôle
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        _login_via_modal(cdp, user, password)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"mine\"]').click()")
+        cdp.wait_for_js("document.querySelectorAll('.saved-hike-card').length === 2", timeout=10)
+        cdp.eval_js("[...document.querySelectorAll('.saved-hike-card')].find(c => !c.textContent.includes('(copie)')).click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Tracé modifié')", timeout=15)
+        dist_reload = cdp.eval_js("document.getElementById('sidebar-content').textContent.match(/Distance réelle\\s*([0-9.]+) km/)[1]")
+        assert dist_reload == dist_v2, (dist_reload, dist_v2)
+        _enter_edit(cdp)
+        assert len(_edit_state(cdp)["cps"]) == n_cps, "saved control points are reused"
+        cdp.eval_js("document.getElementById('edit-cancel').click()")
+        assert_no_js_errors(cdp)
+
+
 TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     # Tier 1 (26)
     (1, "T1-1A-01", t1_1a_01_dist_relative_paths),
@@ -2626,12 +2893,14 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (6, "T6-04", t6_04_weather_map_layers),
     (6, "T6-05", t6_05_mobile_small_screen_scrolls_to_bottom),
     (6, "T6-06", t6_06_meteogram_cloud_section_iso0_codes),
+    (7, "T7-01", t7_01_mobile_touch_edit_drag_insert_bivouac_undo),
+    (7, "T7-02", t7_02_save_edited_hike_update_and_copy),
 ]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run hike-planner opaque-box E2E tests (Tiers 1-6)")
-    parser.add_argument("--tier", choices=["1", "2", "3", "4", "5", "6", "all"], default="all", help="Tier to execute")
+    parser.add_argument("--tier", choices=["1", "2", "3", "4", "5", "6", "7", "all"], default="all", help="Tier to execute")
     parser.add_argument("--filter", default="", help="Run only tests whose ID contains this substring")
     args = parser.parse_args()
 

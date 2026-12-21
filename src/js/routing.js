@@ -63,3 +63,74 @@ export async function routeSegmentIGN(waypointsLatLon) {
   } catch (_) {}
   return sampled.map(c => [c[1], c[0], 500]);
 }
+
+/** Altitudes IGN RGE Alti pour des points [lat, lon] (par lots de 150) ; null si indisponible. */
+export async function fetchElevationsIGN(pointsLatLon) {
+  const out = [];
+  for (let i = 0; i < pointsLatLon.length; i += 150) {
+    const chunk = pointsLatLon.slice(i, i + 150);
+    const lons = chunk.map(p => p[1].toFixed(5)).join('|');
+    const lats = chunk.map(p => p[0].toFixed(5)).join('|');
+    const url = `https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?lon=${lons}&lat=${lats}&resource=ign_rge_alti_wld&zonly=true`;
+    const res = await fetchWithTimeout(url, 8000);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const elev = data?.elevations || [];
+    if (elev.length !== chunk.length) return null;
+    out.push(...elev.map(z => (z > -999 ? Math.round(z) : null)));
+  }
+  return out;
+}
+
+/** Ligne droite densifiée (pas ~50 m) entre a et b, en [lat, lon]. */
+export function densifyStraight(a, b, stepKm = 0.05) {
+  const R = 6371;
+  const dLat = ((b[0] - a[0]) * Math.PI) / 180;
+  const dLon = ((b[1] - a[1]) * Math.PI) / 180;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos((a[0] * Math.PI) / 180) * Math.cos((b[0] * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  const km = 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+  const n = Math.max(1, Math.min(400, Math.ceil(km / stepKm)));
+  return Array.from({ length: n + 1 }, (_, i) => [a[0] + ((b[0] - a[0]) * i) / n, a[1] + ((b[1] - a[1]) * i) / n]);
+}
+
+const segmentRouteCache = new Map();
+
+/**
+ * Tronçon entre deux points [lat, lon] : sentiers BRouter, sinon IGN piéton, sinon ligne droite
+ * (altitudes IGN). Résultat { points: [[lat, lon, alt]], source: 'brouter' | 'ign' | 'straight' }.
+ */
+export async function routeBetween(a, b) {
+  const key = `${a[0].toFixed(5)},${a[1].toFixed(5)}>${b[0].toFixed(5)},${b[1].toFixed(5)}`;
+  if (segmentRouteCache.has(key)) return segmentRouteCache.get(key);
+  let result;
+  try {
+    result = { points: await routeSegmentBRouter([a, b]), source: 'brouter' };
+  } catch (_errBRouter) {
+    try {
+      result = { points: await routeSegmentIGN([a, b]), source: 'ign' };
+    } catch (_errIGN) {
+      const line = densifyStraight(a, b);
+      let elev = null;
+      try {
+        elev = await fetchElevationsIGN(line);
+      } catch (_) {}
+      let last = 0;
+      result = {
+        points: line.map((p, i) => {
+          const z = elev?.[i];
+          if (Number.isFinite(z)) last = z;
+          return [p[0], p[1], Number.isFinite(z) ? z : last];
+        }),
+        source: 'straight'
+      };
+      return result; // never cache a degraded result: retry the trails next time
+    }
+  }
+  segmentRouteCache.set(key, result);
+  return result;
+}
+
+/** Vide le cache des tronçons (tests). */
+export function clearRouteCache() {
+  segmentRouteCache.clear();
+}

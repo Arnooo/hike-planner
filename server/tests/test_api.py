@@ -80,6 +80,28 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(ValidationError, msg=str(bad)):
                 self.store.save_hike(u["id"], bad)
 
+    def test_hike_control_points(self) -> None:
+        u = self.store.create_user("arnaud", "secret-pass")
+        cps = [
+            {"lat": 44.13, "lon": 5.95, "kind": "start"},
+            {"lat": 44.11, "lon": 5.85, "kind": "bivouac"},
+            {"lat": 44.13, "lon": 5.82, "kind": "end"},
+        ]
+        saved = self.store.save_hike(u["id"], {**HIKE, "controlPoints": cps})
+        self.assertEqual(self.store.get_hike(u["id"], saved["id"])["controlPoints"], cps)
+        too_many = [{"lat": 44.0, "lon": 5.0, "kind": "via"}] * 301
+        for bad in (
+            "nope",
+            too_many,
+            [{"lat": 44.0, "lon": 5.0, "kind": "summit"}],
+            [{"lat": 95.0, "lon": 5.0, "kind": "via"}],
+            [{"lat": "44", "lon": 5.0, "kind": "via"}],
+            [{"lat": True, "lon": 5.0, "kind": "via"}],
+            ["x"],
+        ):
+            with self.assertRaises(ValidationError, msg=str(bad)[:80]):
+                self.store.save_hike(u["id"], {**HIKE, "controlPoints": bad})
+
     def test_password_change_revokes_sessions(self) -> None:
         u = self.store.create_user("arnaud", "secret-pass")
         token = self.store.create_session(u["id"])
