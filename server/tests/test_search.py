@@ -218,7 +218,7 @@ class PipelineTests(unittest.TestCase):
         http = FakeHttp()
         res = S.run_search(
             {"origin": {"lat": 44.0, "lon": 5.0}, "maxDriveMin": 60, "days": 3, "maxKmDay": 16,
-             "maxDPlusDay": 1500, "description": "une boucle"},
+             "maxDPlusDay": 1500, "description": "une boucle", "loopOnly": True},
             lambda m, f: None,
             http=http,
         )
@@ -228,6 +228,44 @@ class PipelineTests(unittest.TestCase):
             first = h["stages"][0]["points"][0]
             last = h["stages"][-1]["points"][-1]
             self.assertLess(geo.haversine_km(first, last), 0.6)
+
+    def test_loop_in_description_is_a_preference_not_a_filter(self) -> None:
+        res = S.run_search(
+            {"origin": {"lat": 44.0, "lon": 5.0}, "maxDriveMin": 60, "days": 3, "maxKmDay": 16,
+             "maxDPlusDay": 1500, "description": "une boucle"},
+            lambda m, f: None, http=FakeHttp(),
+        )
+        kinds = [h["kind"] for h in res["results"]]
+        self.assertIn("loop", kinds)
+        self.assertEqual(kinds[0], "loop")  # loops ranked first, traverses still proposed
+
+    def test_ticked_criteria_tolerance_and_flexible_days(self) -> None:
+        base = {"origin": {"lat": 44.0, "lon": 5.0}, "maxDriveMin": 60, "days": 3, "maxKmDay": 16,
+                "maxDPlusDay": 1500, "description": ""}
+        crit = S.parse_criteria({**base, "wanted": {"features": ["summit", "nope"],
+                                                    "flags": ["gr", "bivouac", "evil"]},
+                                 "tolerance": "flexible", "flexDays": True, "limitDPlus": False})
+        self.assertEqual(crit["wanted"], {"features": ["summit"], "flags": ["gr", "bivouac"]})
+        self.assertIn("summit", crit["prefs"]["features"])
+        self.assertTrue(crit["prefs"]["flags"]["gr"])
+        self.assertEqual((crit["tol"], crit["flexDays"], crit["limitDPlus"]), (0.35, True, False))
+        self.assertEqual(S.parse_criteria({**base, "tolerance": "??"})["tolerance"], "normal")
+        # flexible days: longer route -> 4 days, short route -> 2 days, otherwise 3
+        self.assertEqual(S.choose_days(crit, 60, 2000), 4)
+        self.assertEqual(S.choose_days(crit, 20, 500), 2)
+        self.assertEqual(S.choose_days(crit, 42, 2000), 3)
+        strict = S.parse_criteria({**base, "tolerance": "strict"})
+        self.assertEqual(S.choose_days(strict, 60, 2000), 3)
+        self.assertLess(S.km_ceiling(strict), S.km_ceiling(crit))
+        res = S.run_search({**base, "wanted": {"features": ["summit"], "flags": ["gr"]},
+                            "flexDays": True, "tolerance": "flexible"},
+                           lambda m, f: None, http=FakeHttp())
+        self.assertTrue(res["results"])
+        self.assertIn("Sentiers GR", res["criteria"]["prefs"]["labels"])
+        for h in res["results"]:
+            self.assertIn(len(h["stages"]), (2, 3, 4))
+            self.assertEqual(len(h["bivouacs"]), len(h["stages"]) - 1)
+            self.assertEqual(h["search"]["criteria"]["tolerance"], "flexible")
 
     def test_isochrone_failure_falls_back_to_radius(self) -> None:
         class Broken(FakeHttp):

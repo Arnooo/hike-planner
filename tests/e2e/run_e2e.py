@@ -2546,6 +2546,129 @@ def t6_06_meteogram_cloud_section_iso0_codes(srv: DualMountStaticServer) -> None
         assert_no_js_errors(cdp)
 
 
+def t6_07_search_with_ai_assistance(srv: DualMountStaticServer) -> None:
+    """AI option: login required, AI summary + advice, AI score and verdict on cards and detail,
+    and a plain search when the option is unchecked."""
+    today_iso = today_paris_iso()
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_subpath)
+        wait_lure_ready(cdp)
+        cdp.wait_for_js("document.querySelector('#account-box [data-action=\"open-login\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        anon = cdp.eval_js(
+            "(() => { const c = document.querySelector('#search-form input[name=\"useAi\"]');"
+            " return { exists: !!c, disabled: c?.disabled, login: !!document.querySelector('#search-form [data-action=\"open-login\"]') }; })()"
+        )
+        assert anon == {"exists": True, "disabled": True, "login": True}, anon
+        _login_via_modal(cdp)
+        cdp.wait_for_js("document.querySelector('#search-form input[name=\"useAi\"]')?.disabled === false", timeout=10)
+        assert cdp.eval_js("document.querySelector('#search-form input[name=\"useAi\"]').checked")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('search-form'); f.days.value = '2';"
+            " f.description.value = 'boucle avec sommet, bivouac près d\\'une source'; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1", timeout=20)
+        res = cdp.eval_js(
+            """(() => ({ summary: document.getElementById('search-ai-summary')?.textContent || '',
+              score: document.querySelector('.search-result-card .search-ai-score')?.textContent || '',
+              card: document.querySelector('.search-result-card').textContent }))()"""
+        )
+        assert "Compris" in res["summary"] and "Conseil" in res["summary"], res
+        assert "87" in res["score"] and "Belle boucle par le Mont Test" in res["card"], res
+        cdp.eval_js("document.querySelector('.search-result-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Avis de l')", timeout=15)
+        detail = cdp.eval_js("document.getElementById('sidebar-content').textContent")
+        assert "87/100" in detail and "Source au bivouac" in detail and "Dernier jour plus long" in detail
+        # unchecked option -> plain search
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('search-form'); f.useAi.checked = false; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1 && !document.getElementById('search-progress')", timeout=20)
+        assert not cdp.eval_js("!!document.getElementById('search-ai-summary') || !!document.querySelector('.search-ai-score')")
+        assert not cdp.eval_js("document.querySelector('#search-form input[name=\"useAi\"]').checked"), "choice is remembered"
+        assert_no_js_errors(cdp)
+
+
+def t6_08_search_selectable_criteria_and_flexibility(srv: DualMountStaticServer) -> None:
+    """Selectable criteria chips, tolerance, flexible days, optional D+: sent to the API and
+    remembered across reloads."""
+    today_iso = today_paris_iso()
+    payload = build_open_meteo_payload(today_iso)
+    bodies: list[dict] = []
+
+    def handler(client: ChromiumCDP, params: dict) -> None:
+        url = params["request"]["url"]
+        req_id = params["requestId"]
+        if "api.open-meteo.com" in url:
+            client.fulfill_json(req_id, payload)
+        elif "brouter.de" in url:
+            client.fulfill_json(req_id, build_brouter_echo(url))
+        else:
+            if url.endswith("/api/search") and params["request"].get("method") == "POST":
+                bodies.append(json.loads(params["request"].get("postData") or "{}"))
+            client.continue_request(req_id)
+
+    with ChromiumCDP(viewport_width=390, viewport_height=844, mobile=True) as cdp:
+        cdp.set_fetch_routes(
+            [
+                {"urlPattern": "*api.open-meteo.com*", "requestStage": "Request"},
+                {"urlPattern": "*brouter.de*", "requestStage": "Request"},
+                {"urlPattern": "*/api/search", "requestStage": "Request"},
+            ],
+            handler,
+        )
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.eval_js("selectView('search')")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        info = cdp.eval_js(
+            """(() => ({ chips: document.querySelectorAll('#search-criteria input[name="want"]').length,
+              checked: document.querySelectorAll('#search-criteria input[name="want"]:checked').length,
+              tol: document.querySelector('#search-form [name="tolerance"]').value,
+              dplusOn: document.querySelector('#search-form [name="limitDPlus"]').checked }))()"""
+        )
+        assert info == {"chips": 13, "checked": 0, "tol": "normal", "dplusOn": True}, info
+        # chips are tappable (the visible pill toggles the hidden checkbox)
+        for key in ("f:summit", "f:lake", "g:gr", "g:bivouac"):
+            cdp.eval_js(f"document.querySelector('#search-criteria input[value=\"{key}\"]').nextElementSibling.click()")
+        cdp.eval_js(
+            """(() => { const f = document.getElementById('search-form');
+              f.tolerance.value = 'flexible'; f.flexDays.checked = true;
+              f.limitDPlus.click(); })()"""
+        )
+        assert cdp.eval_js("document.querySelector('#search-form [name=\"maxDPlusDay\"]').disabled"), "D+ input disabled"
+        cdp.pump_events(0.4)  # chip colour transition
+        bg = cdp.eval_js(
+            "getComputedStyle(document.querySelector('#search-criteria input[value=\"f:summit\"]').nextElementSibling).backgroundColor"
+        )
+        assert bg not in ("rgb(255, 255, 255)", "rgba(0, 0, 0, 0)"), f"checked chip must be highlighted: {bg}"
+        cdp.eval_js("document.getElementById('search-form').requestSubmit()")
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1", timeout=20)
+        assert bodies, "search request not captured"
+        body = bodies[-1]
+        assert body["wanted"] == {"features": ["summit", "lake", "water"], "flags": ["gr", "bivouac"]}, body["wanted"]
+        assert (body["tolerance"], body["flexDays"], body["limitDPlus"]) == ("flexible", True, False), body
+        assert cdp.eval_js("document.documentElement.scrollWidth") <= 390, "horizontal overflow"
+        # reload: the choices are remembered
+        cdp.navigate(srv.base_url_root)
+        wait_lure_ready(cdp)
+        cdp.eval_js("selectView('search')")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        again = cdp.eval_js(
+            """(() => ({ checked: [...document.querySelectorAll('#search-criteria input[name="want"]:checked')].map(i => i.value),
+              tol: document.querySelector('#search-form [name="tolerance"]').value,
+              flex: document.querySelector('#search-form [name="flexDays"]').checked,
+              dplusOff: document.querySelector('#search-form [name="maxDPlusDay"]').disabled }))()"""
+        )
+        assert again == {"checked": ["f:summit", "f:lake", "g:gr", "g:bivouac"], "tol": "flexible",
+                         "flex": True, "dplusOff": True}, again
+        assert_no_js_errors(cdp)
+
+
 # =========================================================================
 # TIER 7 — ÉDITION DU TRACÉ AU DOIGT (smartphone)
 # =========================================================================
@@ -2893,6 +3016,8 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (6, "T6-04", t6_04_weather_map_layers),
     (6, "T6-05", t6_05_mobile_small_screen_scrolls_to_bottom),
     (6, "T6-06", t6_06_meteogram_cloud_section_iso0_codes),
+    (6, "T6-07", t6_07_search_with_ai_assistance),
+    (6, "T6-08", t6_08_search_selectable_criteria_and_flexibility),
     (7, "T7-01", t7_01_mobile_touch_edit_drag_insert_bivouac_undo),
     (7, "T7-02", t7_02_save_edited_hike_update_and_copy),
 ]

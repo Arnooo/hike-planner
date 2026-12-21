@@ -117,11 +117,14 @@ def make_server(
     allow_signup: bool = True,
     max_users: int = 200,
     secure_cookies: bool | None = None,
+    ai_enabled: bool = False,
+    ai_per_hour: int = 12,
 ) -> ThreadingHTTPServer:
     jobs = SearchJobs(search_runner) if search_runner else None
     login_limiter = RateLimiter(8, 15 * 60)
     signup_limiter = RateLimiter(5, 3600)
     search_limiter = RateLimiter(20, 3600)
+    ai_limiter = RateLimiter(ai_per_hour, 3600)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "hike-planner"
@@ -250,12 +253,13 @@ def make_server(
                 self._serve_static()
                 return
             if path == "/api/health":
-                self._send_json({"ok": True, "search": jobs is not None})
+                self._send_json({"ok": True, "search": jobs is not None, "ai": ai_enabled})
                 return
             if path == "/api/me":
                 user = self._user()
                 self._send_json(
-                    {"user": user, "signup": allow_signup and store.count_users() < max_users}
+                    {"user": user, "signup": allow_signup and store.count_users() < max_users,
+                     "ai": ai_enabled}
                 )
                 return
             if path.startswith("/api/search/"):
@@ -362,6 +366,20 @@ def make_server(
                 body = self._read_json()
                 if not isinstance(body, dict):
                     raise ValidationError("Paramètres de recherche invalides.")
+                # AI assistance: server-side decision only (logged-in users, hourly quota)
+                wants_ai = body.pop("ai", False) is True
+                body.pop("_ai", None)
+                body.pop("_aiNote", None)
+                if wants_ai and ai_enabled:
+                    user = self._user()
+                    if user is None:
+                        body["_aiNote"] = "Connectez-vous pour utiliser l'IA : recherche classique."
+                    elif not ai_limiter.allow(f"u{user['id']}"):
+                        body["_aiNote"] = (
+                            f"Quota IA atteint ({ai_per_hour} recherches / heure) : recherche classique."
+                        )
+                    else:
+                        body["_ai"] = True
                 self._send_json({"job": jobs.submit(body)}, status=202)
                 return
 

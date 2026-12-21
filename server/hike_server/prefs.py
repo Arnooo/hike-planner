@@ -70,7 +70,12 @@ def interpret(description: str) -> dict[str, Any]:
             continue
         if word.rstrip("s") not in known and word not in keywords:
             keywords.append(word)
-    labels = [FEATURES[f][0] for f in features]
+    return {"features": features, "flags": flags, "keywords": keywords[:8],
+            "labels": labels_for(features, flags, keywords[:8])}
+
+
+def labels_for(features: list[str], flags: dict[str, bool], keywords: list[str]) -> list[str]:
+    labels = [FEATURES[f][0] for f in features if f in FEATURES]
     labels += [
         label
         for key, label in (
@@ -84,4 +89,70 @@ def interpret(description: str) -> dict[str, Any]:
         if flags.get(key)
     ]
     labels += [f"« {k} »" for k in keywords[:6]]
-    return {"features": features, "flags": flags, "keywords": keywords[:8], "labels": labels}
+    return labels
+
+
+def merge_ai(base: dict[str, Any], ai: dict[str, Any]) -> dict[str, Any]:
+    """Combine keyword preferences with the LLM interpretation (LLM names replace the noisy
+    leftover words; features and flags are united)."""
+    features = list(dict.fromkeys(ai["features"] + base["features"]))
+    flags = {k: bool(base["flags"].get(k)) or bool(ai["flags"].get(k)) for k in
+             set(base["flags"]) | set(ai["flags"])}
+    if flags.get("loop") and ai["flags"].get("traverse") is False:
+        flags["traverse"] = False
+    names = [normalize(k).strip() for k in ai["keywords"] + ai["placeHints"]]
+    keywords = [k for k in dict.fromkeys(names) if len(k) >= 3][:10]
+    hints = [normalize(h).strip() for h in ai["placeHints"] if normalize(h).strip()]
+    shown: dict[str, str] = {}
+    for k in ai["keywords"] + ai["placeHints"]:
+        shown.setdefault(k.lower(), k)
+    labels = labels_for(features, flags, list(shown.values()))
+    labels += [f"Éviter : {a}" for a in ai["avoid"][:3]]
+    return {
+        "features": features,
+        "flags": flags,
+        "keywords": keywords,
+        "placeHints": hints,
+        "avoid": ai["avoid"],
+        "aiSummary": ai["summary"],
+        "labels": labels,
+    }
+
+
+# Critères cochés dans le formulaire (clés autorisées uniquement).
+SELECTABLE_FEATURES = ("summit", "lake", "water", "waterfall", "gorge", "forest")
+SELECTABLE_FLAGS = ("loop", "traverse", "gr", "quiet", "easy", "hard", "bivouac")
+
+
+def parse_wanted(value: Any) -> dict[str, list[str]]:
+    """Validate the criteria ticked in the search form: {"features": [...], "flags": [...]}."""
+    if not isinstance(value, dict):
+        return {"features": [], "flags": []}
+    feats = value.get("features") if isinstance(value.get("features"), list) else []
+    flags = value.get("flags") if isinstance(value.get("flags"), list) else []
+    return {
+        "features": [f for f in SELECTABLE_FEATURES if f in feats],
+        "flags": [f for f in SELECTABLE_FLAGS if f in flags],
+    }
+
+
+def apply_wanted(prefs: dict[str, Any], wanted: dict[str, list[str]]) -> dict[str, Any]:
+    """Ticked criteria always count, whatever the description (or the AI) says."""
+    if not wanted["features"] and not wanted["flags"]:
+        return prefs
+    features = list(dict.fromkeys(wanted["features"] + prefs["features"]))
+    flags = dict(prefs["flags"])
+    for f in wanted["flags"]:
+        flags[f] = True
+    if "loop" in wanted["flags"] and "traverse" not in wanted["flags"]:
+        flags["traverse"] = False
+    keywords = list(prefs["keywords"])
+    if "gorge" in wanted["features"]:
+        keywords = list(dict.fromkeys([*keywords, "gorges"]))
+    out = {**prefs, "features": features, "flags": flags, "keywords": keywords}
+    labels = labels_for(features, flags, [])
+    extra = [lab for lab in prefs.get("labels", []) if lab not in labels]
+    if flags.get("bivouac") and "water" in features:
+        labels.append("Eau près des bivouacs")
+    out["labels"] = labels + extra
+    return out

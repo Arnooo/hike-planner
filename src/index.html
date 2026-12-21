@@ -103,6 +103,12 @@
       font-size: 13px; font-weight: 600; color: #0f172a; }
     .edit-menu-danger { color: #be123c; border-color: #fecdd3; background: #fff1f2; }
     .edit-menu-hint { font-size: 12px; color: #475569; }
+    /* Critères de recherche cochables (pastilles) */
+    .crit-chip > span { display: inline-block; padding: 4px 9px; border-radius: 9999px; border: 1px solid #cbd5e1;
+      background: #fff; color: #334155; font-size: 11px; font-weight: 600; transition: background-color .15s, color .15s; }
+    .crit-chip:hover > span { background: #f8fafc; }
+    .crit-chip > input:checked + span { background: #059669; border-color: #059669; color: #fff; }
+    .crit-chip > input:focus-visible + span { box-shadow: 0 0 0 2px #6ee7b7; }
     .edit-save-btn { font-weight: 600; padding: 6px 10px; border-radius: 8px; }
     #meteogram-legend { scrollbar-width: none; }
     #meteogram-legend::-webkit-scrollbar { display: none; }

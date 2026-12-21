@@ -1302,7 +1302,51 @@ async function renderSingleLoop(loop, seq = viewSeq) {
 // 4b. COMPTE UTILISATEUR, « MES RANDOS » & RECHERCHE DE RANDONNÉES
 // =========================================================================
 const NAV_BACK_LABELS = { all: 'Catalogue', mine: 'Mes randos', search: 'Résultats de recherche' };
-const accountState = { checked: false, apiAvailable: false, user: null, signup: false, saved: [] };
+const accountState = { checked: false, apiAvailable: false, user: null, signup: false, ai: false, saved: [] };
+// Critères cochables de la recherche (clés reconnues par le serveur : prefs.SELECTABLE_*).
+const SEARCH_CRITERIA = [
+  { group: 'Paysages', items: [
+    ['f:summit', '⛰ Sommets / panoramas'], ['f:lake', '💧 Lacs'], ['f:water', '🚰 Sources / eau'],
+    ['f:waterfall', '🌊 Cascades'], ['f:gorge', '🏞 Gorges / canyons'], ['f:forest', '🌲 Forêt / ombre']] },
+  { group: 'Itinéraire', items: [
+    ['g:loop', '🔁 Boucle de préférence'], ['g:traverse', '➡️ Traversée acceptée'], ['g:gr', '🥾 Sentiers GR'],
+    ['g:quiet', '🌿 Sauvage / peu fréquenté']] },
+  { group: 'Niveau & nuit', items: [
+    ['g:easy', '🙂 Plutôt facile'], ['g:hard', '💪 Plutôt sportif'], ['g:bivouac', '⛺ Eau près des bivouacs']] }
+];
+const SEARCH_PREFS_KEY = 'hp_search_prefs_v1';
+function loadSearchPrefs() {
+  const out = { wanted: [], tolerance: 'normal', flexDays: false, limitDPlus: true };
+  try {
+    const saved = JSON.parse(localStorage.getItem(SEARCH_PREFS_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+      const known = new Set(SEARCH_CRITERIA.flatMap(g => g.items.map(i => i[0])));
+      if (Array.isArray(saved.wanted)) out.wanted = saved.wanted.filter(k => known.has(k));
+      if (['strict', 'normal', 'flexible'].includes(saved.tolerance)) out.tolerance = saved.tolerance;
+      out.flexDays = Boolean(saved.flexDays);
+      out.limitDPlus = saved.limitDPlus !== false;
+    }
+  } catch (_) {}
+  return out;
+}
+function saveSearchPrefs(st) {
+  try {
+    localStorage.setItem(SEARCH_PREFS_KEY, JSON.stringify({
+      wanted: st.wanted, tolerance: st.tolerance, flexDays: st.flexDays, limitDPlus: st.limitDPlus
+    }));
+  } catch (_) {}
+}
+/** 'f:summit' / 'g:loop' -> { features: [...], flags: [...] } pour l'API. */
+function wantedToParams(wanted) {
+  // « Eau près des bivouacs » = bivouac + points d'eau
+  const keys = new Set(wanted);
+  if (keys.has('g:bivouac')) keys.add('f:water');
+  return {
+    features: [...keys].filter(k => k.startsWith('f:')).map(k => k.slice(2)),
+    flags: [...keys].filter(k => k.startsWith('g:')).map(k => k.slice(2))
+  };
+}
+
 const searchState = {
   origin: (() => {
     try {
@@ -1317,6 +1361,8 @@ const searchState = {
   maxDPlusDay: 1000,
   description: '',
   loopOnly: false,
+  useAi: true,
+  ...loadSearchPrefs(),
   running: false,
   progress: null,
   error: null,
@@ -1363,6 +1409,7 @@ async function refreshAccount() {
     accountState.apiAvailable = true;
     accountState.user = me.user;
     accountState.signup = Boolean(me.signup);
+    accountState.ai = Boolean(me.ai);
   } catch (_) {
     accountState.apiAvailable = false;
     accountState.user = null;
@@ -1464,6 +1511,14 @@ function renderSaveActions(loop) {
 function renderSearchInsights(loop) {
   const info = loop.doc?.search;
   if (!info) return '';
+  const ai = info.ai;
+  const aiHtml = ai ? `
+    <div class="bg-white border border-violet-200 rounded-lg p-2 space-y-1">
+      <div class="flex items-center justify-between"><strong>🤖 Avis de l'IA</strong><span class="font-mono">${escHtml(ai.score)}/100</span></div>
+      ${ai.verdict ? `<p class="leading-snug">${escHtml(ai.verdict)}</p>` : ''}
+      ${(ai.pros || []).length ? `<ul class="space-y-0.5">${ai.pros.map(p => `<li>✅ ${escHtml(p)}</li>`).join('')}</ul>` : ''}
+      ${(ai.cons || []).length ? `<ul class="space-y-0.5">${ai.cons.map(p => `<li>⚠️ ${escHtml(p)}</li>`).join('')}</ul>` : ''}
+    </div>` : '';
   const m = info.matches || {};
   const chips = [
     ...(m.summits || []).slice(0, 5).map(n => `⛰ ${n}`),
@@ -1473,6 +1528,7 @@ function renderSearchInsights(loop) {
   return `
     <div class="bg-violet-50/70 border border-violet-200 rounded-xl p-3 text-[11px] text-violet-950 space-y-1.5">
       <div class="flex items-center justify-between"><strong>Pourquoi cette proposition</strong><span class="font-mono">score ${escHtml(info.score)}</span></div>
+      ${aiHtml}
       ${(info.reasons || []).length ? `<ul class="list-disc pl-4 space-y-0.5">${info.reasons.map(r => `<li>${escHtml(r)}</li>`).join('')}</ul>` : ''}
       ${chips.length ? `<div class="flex flex-wrap gap-1">${chips.map(c => `<span class="px-1.5 py-0.5 rounded bg-white border border-violet-200">${escHtml(c)}</span>`).join('')}</div>` : ''}
     </div>`;
@@ -1867,14 +1923,49 @@ function renderSearchView() {
           <input name="days" type="number" min="1" max="10" value="${st.days}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
         <label class="block text-[11px] font-semibold text-slate-700">Km max / jour
           <input name="maxKmDay" type="number" min="4" max="60" step="1" value="${st.maxKmDay}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
-        <label class="block text-[11px] font-semibold text-slate-700">D+ max / jour (m)
-          <input name="maxDPlusDay" type="number" min="150" max="3500" step="50" value="${st.maxDPlusDay}" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm" /></label>
+        <div class="block text-[11px] font-semibold text-slate-700">
+          <label class="flex items-center gap-1"><input name="limitDPlus" type="checkbox" ${st.limitDPlus ? 'checked' : ''} /> D+ max / jour (m)</label>
+          <input name="maxDPlusDay" type="number" min="150" max="3500" step="50" value="${st.maxDPlusDay}" ${st.limitDPlus ? '' : 'disabled'}
+            class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm disabled:bg-slate-100 disabled:text-slate-400" /></div>
       </div>
+      <div class="grid grid-cols-2 gap-2">
+        <label class="block text-[11px] font-semibold text-slate-700">Souplesse des limites
+          <select name="tolerance" class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 text-sm">
+            <option value="strict" ${st.tolerance === 'strict' ? 'selected' : ''}>Stricte</option>
+            <option value="normal" ${st.tolerance === 'normal' ? 'selected' : ''}>Normale (±15 %)</option>
+            <option value="flexible" ${st.tolerance === 'flexible' ? 'selected' : ''}>Large (±35 %)</option>
+          </select></label>
+        <label class="flex items-end gap-1.5 pb-2 text-[11px] font-semibold text-slate-700">
+          <input name="flexDays" type="checkbox" ${st.flexDays ? 'checked' : ''} /> Jours flexibles (±1 j)</label>
+      </div>
+      <fieldset id="search-criteria" class="rounded-lg border border-slate-200 px-2.5 pt-1.5 pb-2">
+        <legend class="px-1 text-[11px] font-bold uppercase tracking-wider text-slate-600">Critères souhaités
+          <span class="normal-case font-normal tracking-normal text-slate-400">(facultatif)</span></legend>
+        ${SEARCH_CRITERIA.map(g => `
+          <div class="mt-1 text-[10px] font-semibold text-slate-500">${g.group}</div>
+          <div class="mt-0.5 flex flex-wrap gap-1">
+            ${g.items.map(([key, label]) => `
+              <label class="crit-chip cursor-pointer select-none">
+                <input type="checkbox" name="want" value="${key}" class="sr-only" ${st.wanted.includes(key) ? 'checked' : ''} />
+                <span>${label}</span>
+              </label>`).join('')}
+          </div>`).join('')}
+        <div class="mt-1.5 text-[10px] text-slate-500">Les critères cochés s'ajoutent à la description et favorisent les itinéraires qui y répondent, sans en exclure aucun.</div>
+      </fieldset>
       <label class="block text-[11px] font-semibold text-slate-700">Ce que vous cherchez
         <textarea name="description" rows="3" maxlength="500" placeholder="Ex : boucle sauvage avec des sommets et un lac, bivouac près d'une source…"
           class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">${escHtml(st.description)}</textarea></label>
       <label class="flex items-center gap-2 text-[11px] font-semibold text-slate-700">
         <input name="loopOnly" type="checkbox" ${st.loopOnly ? 'checked' : ''} /> Boucles uniquement (retour au point de départ)</label>
+      ${accountState.ai ? `
+      <div class="rounded-lg border border-violet-200 bg-violet-50/70 px-2.5 py-2 text-[11px] text-violet-950">
+        <label class="flex items-center gap-2 font-semibold">
+          <input name="useAi" type="checkbox" ${st.useAi && accountState.user ? 'checked' : ''} ${accountState.user ? '' : 'disabled'} />
+          🤖 Affiner avec l'IA (Gemini)</label>
+        <div class="mt-0.5 text-violet-800">${accountState.user
+          ? 'Comprend votre description, puis compare les itinéraires réels trouvés (+10 à 30 s).'
+          : '<button type="button" data-action="open-login" class="underline font-semibold">Connectez-vous</button> pour en profiter.'}</div>
+      </div>` : ''}
       <button type="submit" ${st.running ? 'disabled' : ''}
         class="w-full bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold text-sm py-2.5 rounded-xl shadow-sm transition">
         ${st.running ? 'Recherche en cours…' : '🔎 Chercher des randonnées'}</button>
@@ -1891,7 +1982,7 @@ function renderSearchResults() {
       <div class="bg-sky-50 border border-sky-200 rounded-xl p-3 text-[11px] text-sky-900 space-y-1.5" id="search-progress">
         <div class="flex justify-between"><span>${escHtml(st.progress?.message || 'Démarrage…')}</span><span class="font-mono">${pct}%</span></div>
         <div class="h-1.5 bg-sky-100 rounded-full overflow-hidden"><div class="h-full bg-sky-600 transition-all" style="width:${pct}%"></div></div>
-        <div class="text-sky-700">Isochrone IGN, itinéraires OSM, altitude, étapes et accès routier : 20 à 60 s.</div>
+        <div class="text-sky-700">Isochrone IGN, itinéraires OSM, altitude, étapes et accès routier${st.withAi ? ', analyse IA' : ''} : ${st.withAi ? '1 à 3 min' : '20 à 90 s'}.</div>
       </div>`;
   }
   if (st.error) {
@@ -1900,6 +1991,12 @@ function renderSearchResults() {
   const res = st.result;
   if (!res) return '';
   const labels = res.criteria?.prefs?.labels || [];
+  const ai = res.criteria?.ai || {};
+  const aiBox = ai.summary || ai.overall ? `
+      <div id="search-ai-summary" class="bg-violet-50 border border-violet-200 rounded-xl p-2.5 text-[11px] text-violet-950 space-y-1">
+        ${ai.summary ? `<div><strong>🤖 Compris :</strong> ${escHtml(ai.summary)}</div>` : ''}
+        ${ai.overall ? `<div><strong>Conseil :</strong> ${escHtml(ai.overall)}</div>` : ''}
+      </div>` : '';
   return `
     <div class="space-y-2.5">
       <div class="flex items-center justify-between gap-2">
@@ -1907,6 +2004,8 @@ function renderSearchResults() {
         <span class="text-[10px] text-slate-500">${escHtml(res.isochroneSource || '')}</span>
       </div>
       ${labels.length ? `<div class="flex flex-wrap gap-1 text-[10px]">${labels.map(l => `<span class="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">${escHtml(l)}</span>`).join('')}</div>` : ''}
+      ${aiBox}
+      ${ai.error ? `<div class="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">${escHtml(ai.error)}</div>` : ''}
       ${res.message ? `<div class="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">${escHtml(res.message)}</div>` : ''}
       ${res.results.map((h, i) => `
         <div data-action="select-view" data-view-id="result:${st.seq}:${i}" class="search-result-card cursor-pointer bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-3 transition shadow-sm">
@@ -1916,7 +2015,9 @@ function renderSearchResults() {
               <div class="text-sm font-bold text-slate-900 leading-snug">${escHtml(h.title)}</div>
               <div class="text-[11px] text-slate-500 mt-0.5">${escHtml(h.subtitle)}</div>
             </div>
+            ${h.search?.ai ? `<span class="search-ai-score shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-violet-100 text-violet-800 border border-violet-200" title="Adéquation estimée par l'IA">🤖 ${escHtml(h.search.ai.score)}</span>` : ''}
           </div>
+          ${h.search?.ai?.verdict ? `<div class="mt-1.5 text-[11px] text-slate-700 leading-snug">${escHtml(h.search.ai.verdict)}</div>` : ''}
           <div class="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
             <span class="font-semibold text-emerald-700">${escHtml(formatHikeSummary(h.stats, h.stages.length))}</span>
             <span class="text-slate-500">🚗 ${escHtml(h.driveTime)}</span>
@@ -2024,14 +2125,22 @@ async function submitSearch(form) {
   st.maxDriveMin = Number(fd.get('maxDriveMin')) || 60;
   st.days = Math.max(1, Math.min(10, Number(fd.get('days')) || 3));
   st.maxKmDay = Math.max(4, Math.min(60, Number(fd.get('maxKmDay')) || 16));
-  st.maxDPlusDay = Math.max(150, Math.min(3500, Number(fd.get('maxDPlusDay')) || 1000));
   st.description = String(fd.get('description') || '').slice(0, 500);
   st.loopOnly = fd.get('loopOnly') === 'on';
+  st.limitDPlus = fd.get('limitDPlus') === 'on';
+  if (st.limitDPlus) st.maxDPlusDay = Math.max(150, Math.min(3500, Number(fd.get('maxDPlusDay')) || 1000));
+  st.tolerance = ['strict', 'normal', 'flexible'].includes(fd.get('tolerance')) ? fd.get('tolerance') : 'normal';
+  st.flexDays = fd.get('flexDays') === 'on';
+  st.wanted = fd.getAll('want').map(String);
+  saveSearchPrefs(st);
+  if (form.elements.useAi && !form.elements.useAi.disabled) st.useAi = fd.get('useAi') === 'on';
+  const withAi = Boolean(accountState.ai && accountState.user && st.useAi);
   if (!st.origin) {
     showToast('Choisissez un lieu de départ');
     return;
   }
   const mySeq = ++st.seq;
+  st.withAi = withAi;
   st.running = true;
   st.error = null;
   st.result = null;
@@ -2047,7 +2156,12 @@ async function submitSearch(form) {
         maxKmDay: st.maxKmDay,
         maxDPlusDay: st.maxDPlusDay,
         description: st.description,
-        loopOnly: st.loopOnly
+        loopOnly: st.loopOnly,
+        tolerance: st.tolerance,
+        flexDays: st.flexDays,
+        limitDPlus: st.limitDPlus,
+        wanted: wantedToParams(st.wanted),
+        ai: withAi
       },
       job => {
         if (mySeq !== st.seq) return;
@@ -2456,6 +2570,12 @@ document.getElementById('sidebar-content').addEventListener('submit', e => {
 
 document.getElementById('sidebar-content').addEventListener('input', e => {
   if (e.target.id === 'search-place') onPlaceInput(e.target);
+});
+
+document.getElementById('sidebar-content').addEventListener('change', e => {
+  if (e.target.name === 'limitDPlus' && e.target.form?.id === 'search-form') {
+    e.target.form.maxDPlusDay.disabled = !e.target.checked;
+  }
 });
 
 document.getElementById('sidebar-header-actions').addEventListener('click', e => {
