@@ -27,7 +27,7 @@ from typing import Any
 from . import geo
 from .db import ValidationError
 from . import llm as llm_mod
-from .prefs import interpret, merge_ai, normalize
+from .prefs import apply_wanted, interpret, merge_ai, normalize, parse_wanted
 
 UA = "hike-planner/1.0 (+https://arnaud.joubel.ovh/hike-planner/)"
 IGN = "https://data.geopf.fr"
@@ -40,6 +40,9 @@ RESULT_COLORS = ["#dc2626", "#2563eb", "#16a34a", "#d97706", "#7c3aed", "#0891b2
                  "#65a30d"]
 
 Progress = Callable[[str, float], None]
+
+# Souplesse des limites chiffrées (km/jour, D+/jour, longueur totale, temps de route).
+TOLERANCES = {"strict": 0.0, "normal": 0.15, "flexible": 0.35}
 
 
 class Http:
@@ -96,6 +99,8 @@ def parse_criteria(params: dict[str, Any]) -> dict[str, Any]:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValidationError("Coordonnées du lieu invalides.")
     description = str(params.get("description", ""))[:500]
+    tolerance = params.get("tolerance") if params.get("tolerance") in TOLERANCES else "normal"
+    wanted = parse_wanted(params.get("wanted"))
     return {
         "origin": {"lat": lat, "lon": lon, "name": str(origin.get("name", "Lieu choisi"))[:120]},
         "maxDriveMin": round(_num(params, "maxDriveMin", 60, 10, 240)),
@@ -104,8 +109,42 @@ def parse_criteria(params: dict[str, Any]) -> dict[str, Any]:
         "maxDPlusDay": round(_num(params, "maxDPlusDay", 1000, 150, 3500)),
         "description": description,
         "loopOnly": bool(params.get("loopOnly", False)),
-        "prefs": interpret(description),
+        "tolerance": tolerance,
+        "tol": TOLERANCES[tolerance],
+        "flexDays": bool(params.get("flexDays", False)),
+        "limitDPlus": params.get("limitDPlus", True) is not False,
+        "wanted": wanted,
+        "prefs": apply_wanted(interpret(description), wanted),
     }
+
+
+def min_days(crit: dict[str, Any]) -> int:
+    return max(1, crit["days"] - 1) if crit["flexDays"] else crit["days"]
+
+
+def max_days(crit: dict[str, Any]) -> int:
+    return min(10, crit["days"] + 1) if crit["flexDays"] else crit["days"]
+
+
+def km_ceiling(crit: dict[str, Any], margin: float = 1.05) -> float:
+    """Longest acceptable total distance (extra day + tolerance)."""
+    return max_days(crit) * crit["maxKmDay"] * (margin + crit["tol"])
+
+
+def choose_days(crit: dict[str, Any], km: float, dplus: float) -> int:
+    """Requested days, or ±1 day (flexible mode) when the route is clearly longer / shorter."""
+    days = crit["days"]
+    if not crit["flexDays"]:
+        return days
+    soft = 1 + crit["tol"] / 2
+    need = math.ceil(km / (crit["maxKmDay"] * soft) - 1e-9)
+    if crit["limitDPlus"]:
+        need = max(need, math.ceil(dplus / (crit["maxDPlusDay"] * soft) - 1e-9))
+    if need > days:
+        return min(max_days(crit), need)
+    if days > 1 and km <= (days - 1) * crit["maxKmDay"] * 0.75:
+        return min_days(crit)
+    return days
 
 
 # --------------------------------------------------------------------------------------
@@ -352,8 +391,9 @@ def build_trail_candidates(
     user wants a loop).
     """
     line = trail["line"]
-    total_max = crit["days"] * crit["maxKmDay"]
-    target = total_max * section_ratio
+    total_pref = crit["days"] * crit["maxKmDay"]
+    target = total_pref * section_ratio
+    lower = min_days(crit) * crit["maxKmDay"] * 0.35
     stride = max(1, len(line) // 1500)
     inside_idx = [i for i in range(0, len(line), stride) if area.contains(line[i][0], line[i][1])]
     if not inside_idx:
@@ -362,7 +402,7 @@ def build_trail_candidates(
     is_loop = geo.haversine_km(line[0], line[-1]) < 0.4 and trail["lengthKm"] > 3
     start_idx = min(inside_idx, key=lambda i: geo.haversine_km(origin, line[i]))
     cands: list[dict] = []
-    if is_loop and total_max * 0.35 <= trail["lengthKm"] <= total_max * 1.05:
+    if is_loop and lower <= trail["lengthKm"] <= km_ceiling(crit):
         rotated = line[start_idx:] + line[1 : start_idx + 1]
         cands.append({"kind": "loop", "line": rotated, "trail": trail})
         return cands
@@ -370,7 +410,7 @@ def build_trail_candidates(
     cum = geo.cumulative_km(line)
     fwd_len = cum[-1] - cum[start_idx]
     back_len = cum[start_idx]
-    if max(fwd_len, back_len) < total_max * 0.35:
+    if max(fwd_len, back_len) < lower:
         return []
     if fwd_len >= back_len:
         end_km = cum[start_idx] + min(target, fwd_len)
@@ -380,7 +420,7 @@ def build_trail_candidates(
         start_km = cum[start_idx] - min(target, back_len)
         first = next(i for i in range(len(line)) if cum[i] >= start_km - 1e-6)
         section = list(reversed(line[first : start_idx + 1]))
-    if geo.polyline_km(section) < total_max * min(0.35, section_ratio * 0.6):
+    if geo.polyline_km(section) < total_pref * min(0.35, section_ratio * 0.6) * min_days(crit) / crit["days"]:
         return []
     cands.append({"kind": "traverse", "line": section, "trail": trail})
     return cands
@@ -412,7 +452,7 @@ def build_generated_candidates(
         except Exception:  # noqa: BLE001
             continue
         length = geo.polyline_km(line)
-        if not (total * 0.5 <= length <= crit["days"] * crit["maxKmDay"] * 1.1):
+        if not (total * 0.5 * min_days(crit) / crit["days"] <= length <= km_ceiling(crit, 1.1)):
             continue
         out.append(
             {
@@ -440,7 +480,7 @@ def close_loop(http: Http, cand: dict[str, Any], crit: dict[str, Any]) -> dict[s
     except Exception:  # noqa: BLE001
         return None
     total = geo.polyline_km(line) + geo.polyline_km(back)
-    if total > crit["days"] * crit["maxKmDay"] * 1.05:
+    if total > km_ceiling(crit):
         return None
     # Section points have no elevation yet; the return leg has BRouter's: drop it, the
     # whole loop is re-sampled through IGN RGE Alti later.
@@ -503,17 +543,25 @@ def score_candidate(c: dict[str, Any], crit: dict[str, Any]) -> tuple[float, lis
     for v in c["violations"]:
         score -= 18
         reasons.append(f"⚠ {v}")
-    used = c["stats"]["distanceKm"] / (crit["days"] * crit["maxKmDay"])
+    for v in c.get("tolerated", []):
+        score -= 4
+        reasons.append(f"≈ {v}")
+    n_days = len(c["stages"])
+    if n_days != crit["days"]:
+        score -= 6 * abs(n_days - crit["days"])
+        reasons.append(f"Proposée en {n_days} jour{'s' if n_days > 1 else ''} (au lieu de {crit['days']})")
+    used = c["stats"]["distanceKm"] / (n_days * crit["maxKmDay"])
     score -= abs(0.85 - used) * 40
     if c["driveMin"] is not None:
         score -= c["driveMin"] * 0.12
     if c["kind"] == "traverse":
-        score -= 4 if flags.get("traverse") else 12
+        score -= 4 if flags.get("traverse") else (18 if flags.get("loop") else 12)
         reasons.append("Traversée : prévoir le retour (navette / transport)")
-    elif c.get("closedLoop"):
-        reasons.append("Boucle : section balisée + retour au départ par d'autres sentiers")
-    elif flags.get("loop"):
-        score += 6
+    else:
+        if c.get("closedLoop"):
+            reasons.append("Boucle : section balisée + retour au départ par d'autres sentiers")
+        if flags.get("loop"):
+            score += 10
     trail_name = normalize(c["trail"].get("name", "") + " " + c["trail"].get("ref", ""))
     for kw in prefs["keywords"]:
         if f" {kw}" in trail_name:
@@ -535,9 +583,9 @@ def score_candidate(c: dict[str, Any], crit: dict[str, Any]) -> tuple[float, lis
     if flags.get("quiet") and c["trail"].get("group") in ("LOC", "REG", "GEN"):
         score += 6
     if flags.get("easy"):
-        score -= c["stats"]["dPlus"] / max(1, crit["days"]) / 120
+        score -= c["stats"]["dPlus"] / max(1, n_days) / 120
     if flags.get("hard"):
-        score += c["stats"]["dPlus"] / max(1, crit["days"]) / 150
+        score += c["stats"]["dPlus"] / max(1, n_days) / 150
     for name in e["summits"] + [x for x in e["lakes"] if "plan(s)" not in x]:
         if _matches_hint(name, prefs.get("placeHints") or []):
             score += 12
@@ -613,7 +661,8 @@ def to_hike_doc(c: dict[str, Any], crit: dict[str, Any], rank: int) -> dict[str,
             "matches": c["enrich"],
             **({"ai": c["ai"]} if c.get("ai") else {}),
             "criteria": {k: crit[k] for k in ("maxDriveMin", "days", "maxKmDay", "maxDPlusDay",
-                                               "description")},
+                                               "description", "tolerance", "flexDays",
+                                               "limitDPlus", "wanted")},
         },
         "notes": "",
     }
@@ -636,7 +685,7 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
         progress("Analyse de votre demande par l'IA (Gemini)…", 0.02)
         try:
             interpreted = llm_mod.interpret_request(llm, crit["description"], crit)
-            crit["prefs"] = merge_ai(crit["prefs"], interpreted)
+            crit["prefs"] = apply_wanted(merge_ai(crit["prefs"], interpreted), crit["wanted"])
             crit["ai"]["summary"] = interpreted["summary"]
         except llm_mod.LLMError as exc:
             crit["ai"]["error"] = f"Analyse IA indisponible ({exc}) : recherche par mots-clés."
@@ -703,7 +752,7 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
             build_generated_candidates(http, crit, area_feats["summit"], area, limit=n_gen)
         )
     loop_fallback_note = None
-    if want_loop:
+    if crit["loopOnly"]:  # "boucle" souhaitée = bonus ; « boucles uniquement » = filtre
         if any(c["kind"] == "loop" for c in candidates):
             candidates = [c for c in candidates if c["kind"] == "loop"]
         else:
@@ -717,8 +766,8 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
                 "Essayez d'augmenter le temps de route ou la distance par jour."}
 
     # Pre-rank cheaply by length fit, keep the best few for the expensive steps.
-    total_max = crit["days"] * crit["maxKmDay"]
-    candidates.sort(key=lambda c: abs(geo.polyline_km(c["line"]) - 0.85 * total_max))
+    total_pref = crit["days"] * crit["maxKmDay"]
+    candidates.sort(key=lambda c: abs(geo.polyline_km(c["line"]) - 0.85 * total_pref))
     candidates = _dedupe(candidates)[: max_results + (6 if use_ai else 4)]
 
     finished: list[dict] = []
@@ -727,19 +776,27 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
         pts = geo.resample(c["line"], 0.1)
         if not c.get("generated"):
             pts = fetch_elevations(http, [p[:2] for p in pts])
-        stages = split_days(pts, crit["days"])
-        violations = []
+        stats = geo.elevation_stats(pts)
+        stages = split_days(pts, choose_days(crit, stats["distanceKm"], stats["dPlus"]))
+        violations: list[str] = []
+        tolerated: list[str] = []
         for d, s in enumerate(stages, start=1):
             st = geo.elevation_stats(s)
-            if st["distanceKm"] > crit["maxKmDay"] * 1.03:
-                violations.append(f"J{d} : {st['distanceKm']:.1f} km > {crit['maxKmDay']:.0f} km")
-            if st["dPlus"] > crit["maxDPlusDay"] * 1.05:
-                violations.append(f"J{d} : +{st['dPlus']} m > +{crit['maxDPlusDay']} m")
-        stats = geo.elevation_stats(pts)
-        c.update(stages=stages, stats=stats, violations=violations)
+            km, lim_km = st["distanceKm"], crit["maxKmDay"]
+            if km > lim_km * (1.03 + crit["tol"]):
+                violations.append(f"J{d} : {km:.1f} km > {lim_km:.0f} km")
+            elif km > lim_km * 1.03:
+                tolerated.append(f"J{d} : {km:.1f} km (max {lim_km:.0f}, toléré)")
+            if crit["limitDPlus"]:
+                lim_d = crit["maxDPlusDay"]
+                if st["dPlus"] > lim_d * (1.05 + crit["tol"]):
+                    violations.append(f"J{d} : +{st['dPlus']} m > +{lim_d} m")
+                elif st["dPlus"] > lim_d * 1.05:
+                    tolerated.append(f"J{d} : +{st['dPlus']} m (max +{lim_d}, toléré)")
+        c.update(stages=stages, stats=stats, violations=violations, tolerated=tolerated)
         c["enrich"] = enrich(geo.resample(pts, 0.1), area_feats, [s[-1] for s in stages[:-1]])
         c["driveMin"] = drive_minutes(http, crit["origin"], pts[0])
-        if c["driveMin"] is not None and c["driveMin"] > crit["maxDriveMin"] * 1.15:
+        if c["driveMin"] is not None and c["driveMin"] > crit["maxDriveMin"] * (1.15 + crit["tol"]):
             continue
         c["startCity"] = reverse_city(http, pts[0])
         c["score"], c["reasons"] = score_candidate(c, crit)

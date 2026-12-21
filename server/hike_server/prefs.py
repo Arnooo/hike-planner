@@ -117,3 +117,42 @@ def merge_ai(base: dict[str, Any], ai: dict[str, Any]) -> dict[str, Any]:
         "aiSummary": ai["summary"],
         "labels": labels,
     }
+
+
+# Critères cochés dans le formulaire (clés autorisées uniquement).
+SELECTABLE_FEATURES = ("summit", "lake", "water", "waterfall", "gorge", "forest")
+SELECTABLE_FLAGS = ("loop", "traverse", "gr", "quiet", "easy", "hard", "bivouac")
+
+
+def parse_wanted(value: Any) -> dict[str, list[str]]:
+    """Validate the criteria ticked in the search form: {"features": [...], "flags": [...]}."""
+    if not isinstance(value, dict):
+        return {"features": [], "flags": []}
+    feats = value.get("features") if isinstance(value.get("features"), list) else []
+    flags = value.get("flags") if isinstance(value.get("flags"), list) else []
+    return {
+        "features": [f for f in SELECTABLE_FEATURES if f in feats],
+        "flags": [f for f in SELECTABLE_FLAGS if f in flags],
+    }
+
+
+def apply_wanted(prefs: dict[str, Any], wanted: dict[str, list[str]]) -> dict[str, Any]:
+    """Ticked criteria always count, whatever the description (or the AI) says."""
+    if not wanted["features"] and not wanted["flags"]:
+        return prefs
+    features = list(dict.fromkeys(wanted["features"] + prefs["features"]))
+    flags = dict(prefs["flags"])
+    for f in wanted["flags"]:
+        flags[f] = True
+    if "loop" in wanted["flags"] and "traverse" not in wanted["flags"]:
+        flags["traverse"] = False
+    keywords = list(prefs["keywords"])
+    if "gorge" in wanted["features"]:
+        keywords = list(dict.fromkeys([*keywords, "gorges"]))
+    out = {**prefs, "features": features, "flags": flags, "keywords": keywords}
+    labels = labels_for(features, flags, [])
+    extra = [lab for lab in prefs.get("labels", []) if lab not in labels]
+    if flags.get("bivouac") and "water" in features:
+        labels.append("Eau près des bivouacs")
+    out["labels"] = labels + extra
+    return out

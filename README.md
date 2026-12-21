@@ -7,6 +7,12 @@ Outil générique de planification de randonnées multi-jours, servi sous
   des randonnées accessibles en **X minutes de voiture** (isochrone IGN réel), selon des critères :
   **nombre de jours, km max / jour, D+ max / jour**, et une **courte description** de ce que l'on
   cherche (« boucle sauvage avec sommets et un lac, bivouac près d'une source »…).
+  **Critères cochables** (sommets, lacs, sources, cascades, gorges, forêt, boucle de préférence,
+  traversée acceptée, GR, sauvage, facile, sportif, eau près des bivouacs) : ils s'ajoutent à la
+  description et favorisent sans exclure. **Souplesse** des limites (stricte / normale ±15 % /
+  large ±35 %, sur km/jour, D+/jour, longueur et temps de route), **jours flexibles** (±1 jour
+  selon la longueur réelle) et **D+ facultatif**. Seule la case « Boucles uniquement » filtre ;
+  « boucle » dans la description ou cochée = préférence. Les choix sont mémorisés.
 - **Recherche assistée par IA (Gemini)**, pour les utilisateurs connectés (case « 🤖 Affiner avec
   l'IA ») : le modèle **comprend la description** (envies, choses à éviter, noms réels de sommets /
   lacs / massifs à portée) pour orienter la recherche, puis **compare les itinéraires réels**
