@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=int(os.environ.get("HIKE_PORT", "8790")))
     s.add_argument("--static", type=Path, default=None, help="serve this dist/ dir (dev)")
     s.add_argument("--no-search", action="store_true", help="disable the search engine")
+    s.add_argument("--no-ai", action="store_true",
+                   help="disable the Gemini assistance (key file: HIKE_GEMINI_KEY_FILE)")
     s.add_argument(
         "--no-signup",
         action="store_true",
@@ -68,10 +70,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "serve":
         runner = None
+        client = None
         if not args.no_search:
+            from .llm import load_client
             from .search import run_search
 
-            runner = run_search
+            client = None if args.no_ai else load_client()
+
+            def runner(params, progress):  # noqa: ANN001, ANN202
+                return run_search(params, progress, llm=client)
         server = make_server(
             args.host,
             args.port,
@@ -79,8 +86,10 @@ def main(argv: list[str] | None = None) -> int:
             search_runner=runner,
             static_dir=args.static,
             allow_signup=not args.no_signup,
+            ai_enabled=client is not None,
         )
-        print(f"hike-planner API on http://{args.host}:{server.server_address[1]}", flush=True)
+        ai_txt = f", IA {client.name} ({client.model} + {client.fast_model})" if client else ", IA désactivée"
+        print(f"hike-planner API on http://{args.host}:{server.server_address[1]}{ai_txt}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

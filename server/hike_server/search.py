@@ -26,7 +26,8 @@ from typing import Any
 
 from . import geo
 from .db import ValidationError
-from .prefs import interpret, normalize
+from . import llm as llm_mod
+from .prefs import interpret, merge_ai, normalize
 
 UA = "hike-planner/1.0 (+https://arnaud.joubel.ovh/hike-planner/)"
 IGN = "https://data.geopf.fr"
@@ -392,7 +393,9 @@ def build_generated_candidates(
     total = crit["days"] * crit["maxKmDay"] * 0.85
     origin = (crit["origin"]["lat"], crit["origin"]["lon"])
     named = [s for s in summits if s["name"] and area.contains(s["lat"], s["lon"])]
-    named.sort(key=lambda s: geo.haversine_km(origin, (s["lat"], s["lon"])))
+    hints = crit["prefs"].get("placeHints") or []
+    named.sort(key=lambda s: (not _matches_hint(s["name"], hints),
+                              geo.haversine_km(origin, (s["lat"], s["lon"]))))
     out: list[dict] = []
     for s in named[: limit * 3]:
         if len(out) >= limit:
@@ -535,6 +538,10 @@ def score_candidate(c: dict[str, Any], crit: dict[str, Any]) -> tuple[float, lis
         score -= c["stats"]["dPlus"] / max(1, crit["days"]) / 120
     if flags.get("hard"):
         score += c["stats"]["dPlus"] / max(1, crit["days"]) / 150
+    for name in e["summits"] + [x for x in e["lakes"] if "plan(s)" not in x]:
+        if _matches_hint(name, prefs.get("placeHints") or []):
+            score += 12
+            reasons.append(f"Passe par {name} (suggéré)")
     if e["summits"]:
         reasons.append("Sommets : " + ", ".join(e["summits"][:4]))
     if any(e["bivouacWater"]):
@@ -604,6 +611,7 @@ def to_hike_doc(c: dict[str, Any], crit: dict[str, Any], rank: int) -> dict[str,
             "reasons": c["reasons"],
             "violations": c["violations"],
             "matches": c["enrich"],
+            **({"ai": c["ai"]} if c.get("ai") else {}),
             "criteria": {k: crit[k] for k in ("maxDriveMin", "days", "maxKmDay", "maxDPlusDay",
                                                "description")},
         },
@@ -617,9 +625,21 @@ def to_hike_doc(c: dict[str, Any], crit: dict[str, Any], rank: int) -> dict[str,
 
 
 def run_search(params: dict[str, Any], progress: Progress, http: Http | None = None,
-               max_results: int = 8) -> dict[str, Any]:
+               max_results: int = 8, llm: llm_mod.GeminiClient | None = None) -> dict[str, Any]:
     http = http or Http()
     crit = parse_criteria(params)
+    use_ai = llm is not None and params.get("_ai") is True
+    crit["ai"] = {"enabled": use_ai,
+                  "model": f"{llm.model} + {llm.fast_model}" if use_ai and llm else None,
+                  "summary": None, "overall": None, "error": params.get("_aiNote")}
+    if use_ai:
+        progress("Analyse de votre demande par l'IA (Gemini)…", 0.02)
+        try:
+            interpreted = llm_mod.interpret_request(llm, crit["description"], crit)
+            crit["prefs"] = merge_ai(crit["prefs"], interpreted)
+            crit["ai"]["summary"] = interpreted["summary"]
+        except llm_mod.LLMError as exc:
+            crit["ai"]["error"] = f"Analyse IA indisponible ({exc}) : recherche par mots-clés."
     progress("Zone accessible en voiture (isochrone)…", 0.05)
     ring, iso_source = fetch_isochrone(http, crit["origin"], crit["maxDriveMin"])
     area = geo.Area(ring)
@@ -674,7 +694,9 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
     area_feats = fetch_features(http, bbox) if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) < 4.0 else {
         "summit": [], "lake": [], "water": [], "waterfall": []}
 
-    if "summit" in crit["prefs"]["features"] or len(candidates) < 3:
+    hint_summits = any(_matches_hint(s["name"], crit["prefs"].get("placeHints") or [])
+                       for s in area_feats["summit"])
+    if "summit" in crit["prefs"]["features"] or hint_summits or len(candidates) < 3:
         progress("Génération de boucles autour des sommets (BRouter)…", 0.5)
         n_gen = 3 if want_loop else 2
         candidates.extend(
@@ -697,7 +719,7 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
     # Pre-rank cheaply by length fit, keep the best few for the expensive steps.
     total_max = crit["days"] * crit["maxKmDay"]
     candidates.sort(key=lambda c: abs(geo.polyline_km(c["line"]) - 0.85 * total_max))
-    candidates = _dedupe(candidates)[: max_results + 4]
+    candidates = _dedupe(candidates)[: max_results + (6 if use_ai else 4)]
 
     finished: list[dict] = []
     for i, c in enumerate(candidates):
@@ -724,12 +746,34 @@ def run_search(params: dict[str, Any], progress: Progress, http: Http | None = N
         finished.append(c)
 
     finished.sort(key=lambda c: c["score"], reverse=True)
+    if use_ai and finished:
+        progress("Comparaison des itinéraires par l'IA…", 0.96)
+        pool = finished[: max_results + 4]
+        try:
+            judged = llm_mod.judge_candidates(llm, crit, pool)
+            for i, c in enumerate(pool):
+                c["ai"] = judged["ranking"].get(i)
+            crit["ai"]["overall"] = judged["overall"] or None
+            # AI fit first, rule score breaks ties; unranked candidates go last
+            pool.sort(key=lambda c: (c.get("ai") is not None, (c.get("ai") or {}).get("score", 0),
+                                     c["score"]), reverse=True)
+            finished = pool
+        except llm_mod.LLMError as exc:
+            note = f"Classement IA indisponible ({exc}) : classement par règles."
+            crit["ai"]["error"] = f"{crit['ai']['error']} {note}" if crit["ai"]["error"] else note
     results = [to_hike_doc(c, crit, i) for i, c in enumerate(finished[:max_results])]
     progress("Terminé", 1.0)
     return {"criteria": _public_crit(crit), "isochrone": ring, "isochroneSource": iso_source,
             "results": results,
             "message": (loop_fallback_note if results else
                         "Aucun itinéraire ne respecte le temps de route demandé.")}
+
+
+def _matches_hint(name: str, hints: list[str]) -> bool:
+    if not name or not hints:
+        return False
+    n = normalize(name)
+    return any(f" {h} " in n or normalize(h).strip() == n.strip() for h in hints)
 
 
 def _public_crit(crit: dict[str, Any]) -> dict[str, Any]:

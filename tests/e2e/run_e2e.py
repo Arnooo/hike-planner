@@ -2546,6 +2546,53 @@ def t6_06_meteogram_cloud_section_iso0_codes(srv: DualMountStaticServer) -> None
         assert_no_js_errors(cdp)
 
 
+def t6_07_search_with_ai_assistance(srv: DualMountStaticServer) -> None:
+    """AI option: login required, AI summary + advice, AI score and verdict on cards and detail,
+    and a plain search when the option is unchecked."""
+    today_iso = today_paris_iso()
+    with ChromiumCDP() as cdp:
+        setup_standard_mocks(cdp, today_iso)
+        cdp.navigate(srv.base_url_subpath)
+        wait_lure_ready(cdp)
+        cdp.wait_for_js("document.querySelector('#account-box [data-action=\"open-login\"]')", timeout=10)
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        anon = cdp.eval_js(
+            "(() => { const c = document.querySelector('#search-form input[name=\"useAi\"]');"
+            " return { exists: !!c, disabled: c?.disabled, login: !!document.querySelector('#search-form [data-action=\"open-login\"]') }; })()"
+        )
+        assert anon == {"exists": True, "disabled": True, "login": True}, anon
+        _login_via_modal(cdp)
+        cdp.wait_for_js("document.querySelector('#search-form input[name=\"useAi\"]')?.disabled === false", timeout=10)
+        assert cdp.eval_js("document.querySelector('#search-form input[name=\"useAi\"]').checked")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('search-form'); f.days.value = '2';"
+            " f.description.value = 'boucle avec sommet, bivouac près d\\'une source'; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1", timeout=20)
+        res = cdp.eval_js(
+            """(() => ({ summary: document.getElementById('search-ai-summary')?.textContent || '',
+              score: document.querySelector('.search-result-card .search-ai-score')?.textContent || '',
+              card: document.querySelector('.search-result-card').textContent }))()"""
+        )
+        assert "Compris" in res["summary"] and "Conseil" in res["summary"], res
+        assert "87" in res["score"] and "Belle boucle par le Mont Test" in res["card"], res
+        cdp.eval_js("document.querySelector('.search-result-card').click()")
+        cdp.wait_for_js("document.getElementById('sidebar-content').textContent.includes('Avis de l')", timeout=15)
+        detail = cdp.eval_js("document.getElementById('sidebar-content').textContent")
+        assert "87/100" in detail and "Source au bivouac" in detail and "Dernier jour plus long" in detail
+        # unchecked option -> plain search
+        cdp.eval_js("document.querySelector('[data-nav-tab=\"search\"]').click()")
+        cdp.wait_for_js("document.getElementById('search-form') !== null")
+        cdp.eval_js(
+            "(() => { const f = document.getElementById('search-form'); f.useAi.checked = false; f.requestSubmit(); })()"
+        )
+        cdp.wait_for_js("document.querySelectorAll('.search-result-card').length === 1 && !document.getElementById('search-progress')", timeout=20)
+        assert not cdp.eval_js("!!document.getElementById('search-ai-summary') || !!document.querySelector('.search-ai-score')")
+        assert not cdp.eval_js("document.querySelector('#search-form input[name=\"useAi\"]').checked"), "choice is remembered"
+        assert_no_js_errors(cdp)
+
+
 # =========================================================================
 # TIER 7 — ÉDITION DU TRACÉ AU DOIGT (smartphone)
 # =========================================================================
@@ -2893,6 +2940,7 @@ TESTS: list[tuple[int, str, Callable[[DualMountStaticServer], None]]] = [
     (6, "T6-04", t6_04_weather_map_layers),
     (6, "T6-05", t6_05_mobile_small_screen_scrolls_to_bottom),
     (6, "T6-06", t6_06_meteogram_cloud_section_iso0_codes),
+    (6, "T6-07", t6_07_search_with_ai_assistance),
     (7, "T7-01", t7_01_mobile_touch_edit_drag_insert_bivouac_undo),
     (7, "T7-02", t7_02_save_edited_hike_update_and_copy),
 ]

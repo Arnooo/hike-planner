@@ -70,7 +70,12 @@ def interpret(description: str) -> dict[str, Any]:
             continue
         if word.rstrip("s") not in known and word not in keywords:
             keywords.append(word)
-    labels = [FEATURES[f][0] for f in features]
+    return {"features": features, "flags": flags, "keywords": keywords[:8],
+            "labels": labels_for(features, flags, keywords[:8])}
+
+
+def labels_for(features: list[str], flags: dict[str, bool], keywords: list[str]) -> list[str]:
+    labels = [FEATURES[f][0] for f in features if f in FEATURES]
     labels += [
         label
         for key, label in (
@@ -84,4 +89,31 @@ def interpret(description: str) -> dict[str, Any]:
         if flags.get(key)
     ]
     labels += [f"« {k} »" for k in keywords[:6]]
-    return {"features": features, "flags": flags, "keywords": keywords[:8], "labels": labels}
+    return labels
+
+
+def merge_ai(base: dict[str, Any], ai: dict[str, Any]) -> dict[str, Any]:
+    """Combine keyword preferences with the LLM interpretation (LLM names replace the noisy
+    leftover words; features and flags are united)."""
+    features = list(dict.fromkeys(ai["features"] + base["features"]))
+    flags = {k: bool(base["flags"].get(k)) or bool(ai["flags"].get(k)) for k in
+             set(base["flags"]) | set(ai["flags"])}
+    if flags.get("loop") and ai["flags"].get("traverse") is False:
+        flags["traverse"] = False
+    names = [normalize(k).strip() for k in ai["keywords"] + ai["placeHints"]]
+    keywords = [k for k in dict.fromkeys(names) if len(k) >= 3][:10]
+    hints = [normalize(h).strip() for h in ai["placeHints"] if normalize(h).strip()]
+    shown: dict[str, str] = {}
+    for k in ai["keywords"] + ai["placeHints"]:
+        shown.setdefault(k.lower(), k)
+    labels = labels_for(features, flags, list(shown.values()))
+    labels += [f"Éviter : {a}" for a in ai["avoid"][:3]]
+    return {
+        "features": features,
+        "flags": flags,
+        "keywords": keywords,
+        "placeHints": hints,
+        "avoid": ai["avoid"],
+        "aiSummary": ai["summary"],
+        "labels": labels,
+    }

@@ -74,7 +74,15 @@ def _fake_search_result(params: dict[str, Any]) -> dict[str, Any]:
                                "waterfalls": 0, "bivouacWater": [True] * (days - 1)}},
         "notes": "",
     }
-    return {"criteria": {**params, "prefs": {"labels": ["Sommets / panoramas"]}},
+    ai = {"enabled": False, "summary": None, "overall": None, "error": params.get("_aiNote")}
+    if params.get("_ai") is True:  # simulated Gemini assistance (no network in E2E)
+        ai = {"enabled": True, "model": "simulated", "error": None,
+              "summary": "Boucle avec un sommet, bivouac près d'une source (simulé).",
+              "overall": "La boucle du Mont Test coche toutes les cases."}
+        hike["search"]["ai"] = {"score": 87, "verdict": "Belle boucle par le Mont Test, eau aux bivouacs.",
+                                "pros": ["Sommet panoramique", "Source au bivouac"],
+                                "cons": ["Dernier jour plus long"]}
+    return {"criteria": {**params, "prefs": {"labels": ["Sommets / panoramas"]}, "ai": ai},
             "isochrone": ring, "isochroneSource": "IGN (temps de route réel)",
             "results": [hike], "message": None}
 
@@ -97,7 +105,7 @@ def start_embedded_api() -> tuple[Any, Any, Path]:
         time.sleep(0.2)
         return _fake_search_result(params)
 
-    api_server = _make_api("127.0.0.1", 0, store, search_runner=runner)
+    api_server = _make_api("127.0.0.1", 0, store, search_runner=runner, ai_enabled=True)
     threading.Thread(target=api_server.serve_forever, daemon=True).start()
     return api_server, store, tmp
 CHROMIUM_BIN = "/usr/bin/chromium"

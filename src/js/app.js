@@ -1302,7 +1302,7 @@ async function renderSingleLoop(loop, seq = viewSeq) {
 // 4b. COMPTE UTILISATEUR, « MES RANDOS » & RECHERCHE DE RANDONNÉES
 // =========================================================================
 const NAV_BACK_LABELS = { all: 'Catalogue', mine: 'Mes randos', search: 'Résultats de recherche' };
-const accountState = { checked: false, apiAvailable: false, user: null, signup: false, saved: [] };
+const accountState = { checked: false, apiAvailable: false, user: null, signup: false, ai: false, saved: [] };
 const searchState = {
   origin: (() => {
     try {
@@ -1317,6 +1317,7 @@ const searchState = {
   maxDPlusDay: 1000,
   description: '',
   loopOnly: false,
+  useAi: true,
   running: false,
   progress: null,
   error: null,
@@ -1363,6 +1364,7 @@ async function refreshAccount() {
     accountState.apiAvailable = true;
     accountState.user = me.user;
     accountState.signup = Boolean(me.signup);
+    accountState.ai = Boolean(me.ai);
   } catch (_) {
     accountState.apiAvailable = false;
     accountState.user = null;
@@ -1464,6 +1466,14 @@ function renderSaveActions(loop) {
 function renderSearchInsights(loop) {
   const info = loop.doc?.search;
   if (!info) return '';
+  const ai = info.ai;
+  const aiHtml = ai ? `
+    <div class="bg-white border border-violet-200 rounded-lg p-2 space-y-1">
+      <div class="flex items-center justify-between"><strong>🤖 Avis de l'IA</strong><span class="font-mono">${escHtml(ai.score)}/100</span></div>
+      ${ai.verdict ? `<p class="leading-snug">${escHtml(ai.verdict)}</p>` : ''}
+      ${(ai.pros || []).length ? `<ul class="space-y-0.5">${ai.pros.map(p => `<li>✅ ${escHtml(p)}</li>`).join('')}</ul>` : ''}
+      ${(ai.cons || []).length ? `<ul class="space-y-0.5">${ai.cons.map(p => `<li>⚠️ ${escHtml(p)}</li>`).join('')}</ul>` : ''}
+    </div>` : '';
   const m = info.matches || {};
   const chips = [
     ...(m.summits || []).slice(0, 5).map(n => `⛰ ${n}`),
@@ -1473,6 +1483,7 @@ function renderSearchInsights(loop) {
   return `
     <div class="bg-violet-50/70 border border-violet-200 rounded-xl p-3 text-[11px] text-violet-950 space-y-1.5">
       <div class="flex items-center justify-between"><strong>Pourquoi cette proposition</strong><span class="font-mono">score ${escHtml(info.score)}</span></div>
+      ${aiHtml}
       ${(info.reasons || []).length ? `<ul class="list-disc pl-4 space-y-0.5">${info.reasons.map(r => `<li>${escHtml(r)}</li>`).join('')}</ul>` : ''}
       ${chips.length ? `<div class="flex flex-wrap gap-1">${chips.map(c => `<span class="px-1.5 py-0.5 rounded bg-white border border-violet-200">${escHtml(c)}</span>`).join('')}</div>` : ''}
     </div>`;
@@ -1875,6 +1886,15 @@ function renderSearchView() {
           class="mt-1 w-full px-3 py-2 rounded-lg border border-slate-300 text-sm">${escHtml(st.description)}</textarea></label>
       <label class="flex items-center gap-2 text-[11px] font-semibold text-slate-700">
         <input name="loopOnly" type="checkbox" ${st.loopOnly ? 'checked' : ''} /> Boucles uniquement (retour au point de départ)</label>
+      ${accountState.ai ? `
+      <div class="rounded-lg border border-violet-200 bg-violet-50/70 px-2.5 py-2 text-[11px] text-violet-950">
+        <label class="flex items-center gap-2 font-semibold">
+          <input name="useAi" type="checkbox" ${st.useAi && accountState.user ? 'checked' : ''} ${accountState.user ? '' : 'disabled'} />
+          🤖 Affiner avec l'IA (Gemini)</label>
+        <div class="mt-0.5 text-violet-800">${accountState.user
+          ? 'Comprend votre description, puis compare les itinéraires réels trouvés (+10 à 30 s).'
+          : '<button type="button" data-action="open-login" class="underline font-semibold">Connectez-vous</button> pour en profiter.'}</div>
+      </div>` : ''}
       <button type="submit" ${st.running ? 'disabled' : ''}
         class="w-full bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold text-sm py-2.5 rounded-xl shadow-sm transition">
         ${st.running ? 'Recherche en cours…' : '🔎 Chercher des randonnées'}</button>
@@ -1891,7 +1911,7 @@ function renderSearchResults() {
       <div class="bg-sky-50 border border-sky-200 rounded-xl p-3 text-[11px] text-sky-900 space-y-1.5" id="search-progress">
         <div class="flex justify-between"><span>${escHtml(st.progress?.message || 'Démarrage…')}</span><span class="font-mono">${pct}%</span></div>
         <div class="h-1.5 bg-sky-100 rounded-full overflow-hidden"><div class="h-full bg-sky-600 transition-all" style="width:${pct}%"></div></div>
-        <div class="text-sky-700">Isochrone IGN, itinéraires OSM, altitude, étapes et accès routier : 20 à 60 s.</div>
+        <div class="text-sky-700">Isochrone IGN, itinéraires OSM, altitude, étapes et accès routier${st.withAi ? ', analyse IA' : ''} : ${st.withAi ? '1 à 3 min' : '20 à 90 s'}.</div>
       </div>`;
   }
   if (st.error) {
@@ -1900,6 +1920,12 @@ function renderSearchResults() {
   const res = st.result;
   if (!res) return '';
   const labels = res.criteria?.prefs?.labels || [];
+  const ai = res.criteria?.ai || {};
+  const aiBox = ai.summary || ai.overall ? `
+      <div id="search-ai-summary" class="bg-violet-50 border border-violet-200 rounded-xl p-2.5 text-[11px] text-violet-950 space-y-1">
+        ${ai.summary ? `<div><strong>🤖 Compris :</strong> ${escHtml(ai.summary)}</div>` : ''}
+        ${ai.overall ? `<div><strong>Conseil :</strong> ${escHtml(ai.overall)}</div>` : ''}
+      </div>` : '';
   return `
     <div class="space-y-2.5">
       <div class="flex items-center justify-between gap-2">
@@ -1907,6 +1933,8 @@ function renderSearchResults() {
         <span class="text-[10px] text-slate-500">${escHtml(res.isochroneSource || '')}</span>
       </div>
       ${labels.length ? `<div class="flex flex-wrap gap-1 text-[10px]">${labels.map(l => `<span class="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">${escHtml(l)}</span>`).join('')}</div>` : ''}
+      ${aiBox}
+      ${ai.error ? `<div class="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">${escHtml(ai.error)}</div>` : ''}
       ${res.message ? `<div class="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">${escHtml(res.message)}</div>` : ''}
       ${res.results.map((h, i) => `
         <div data-action="select-view" data-view-id="result:${st.seq}:${i}" class="search-result-card cursor-pointer bg-white hover:bg-slate-50 border border-slate-200 hover:border-slate-300 rounded-xl p-3 transition shadow-sm">
@@ -1916,7 +1944,9 @@ function renderSearchResults() {
               <div class="text-sm font-bold text-slate-900 leading-snug">${escHtml(h.title)}</div>
               <div class="text-[11px] text-slate-500 mt-0.5">${escHtml(h.subtitle)}</div>
             </div>
+            ${h.search?.ai ? `<span class="search-ai-score shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-violet-100 text-violet-800 border border-violet-200" title="Adéquation estimée par l'IA">🤖 ${escHtml(h.search.ai.score)}</span>` : ''}
           </div>
+          ${h.search?.ai?.verdict ? `<div class="mt-1.5 text-[11px] text-slate-700 leading-snug">${escHtml(h.search.ai.verdict)}</div>` : ''}
           <div class="mt-2 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
             <span class="font-semibold text-emerald-700">${escHtml(formatHikeSummary(h.stats, h.stages.length))}</span>
             <span class="text-slate-500">🚗 ${escHtml(h.driveTime)}</span>
@@ -2027,11 +2057,14 @@ async function submitSearch(form) {
   st.maxDPlusDay = Math.max(150, Math.min(3500, Number(fd.get('maxDPlusDay')) || 1000));
   st.description = String(fd.get('description') || '').slice(0, 500);
   st.loopOnly = fd.get('loopOnly') === 'on';
+  if (form.elements.useAi && !form.elements.useAi.disabled) st.useAi = fd.get('useAi') === 'on';
+  const withAi = Boolean(accountState.ai && accountState.user && st.useAi);
   if (!st.origin) {
     showToast('Choisissez un lieu de départ');
     return;
   }
   const mySeq = ++st.seq;
+  st.withAi = withAi;
   st.running = true;
   st.error = null;
   st.result = null;
@@ -2047,7 +2080,8 @@ async function submitSearch(form) {
         maxKmDay: st.maxKmDay,
         maxDPlusDay: st.maxDPlusDay,
         description: st.description,
-        loopOnly: st.loopOnly
+        loopOnly: st.loopOnly,
+        ai: withAi
       },
       job => {
         if (mySeq !== st.seq) return;

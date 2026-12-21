@@ -7,6 +7,12 @@ Outil générique de planification de randonnées multi-jours, servi sous
   des randonnées accessibles en **X minutes de voiture** (isochrone IGN réel), selon des critères :
   **nombre de jours, km max / jour, D+ max / jour**, et une **courte description** de ce que l'on
   cherche (« boucle sauvage avec sommets et un lac, bivouac près d'une source »…).
+- **Recherche assistée par IA (Gemini)**, pour les utilisateurs connectés (case « 🤖 Affiner avec
+  l'IA ») : le modèle **comprend la description** (envies, choses à éviter, noms réels de sommets /
+  lacs / massifs à portée) pour orienter la recherche, puis **compare les itinéraires réels**
+  trouvés (données IGN / OSM / BRouter : il ne dessine jamais de tracé) et donne une note /100, un
+  verdict, points forts / faibles et un conseil général. Si l'IA est lente ou indisponible, la
+  recherche continue par mots-clés et classement par règles (message affiché).
 - **Mes randos** : comptes utilisateurs ; chaque randonnée intéressante s'enregistre dans le
   **profil** de l'utilisateur (persistance côté serveur, SQLite).
 - **Catalogue** : les 6 boucles de 3 jours autour de Pertuis (aussi importées dans le profil Arnaud).
@@ -60,7 +66,8 @@ hike-planner/
 │   │   ├── app.py            # API HTTP : comptes, randonnées par utilisateur, recherches
 │   │   ├── db.py             # SQLite (users, sessions, hikes), PBKDF2, validation
 │   │   ├── search.py         # Moteur de recherche (isochrone, OSM, BRouter, IGN)
-│   │   ├── prefs.py          # Interprétation de la description libre (FR/EN)
+│   │   ├── prefs.py          # Interprétation de la description libre (FR/EN) + fusion IA
+│   │   ├── llm.py            # Gemini : compréhension de la demande, classement des itinéraires
 │   │   └── geo.py            # Géométrie (Haversine, Mercator, polygones)
 │   ├── seed/catalogue-hikes.json   # Catalogue routé, importable dans un profil
 │   └── tests/                # unittest (hors ligne)
@@ -123,6 +130,13 @@ python3 -m hike_server --db ../data/hike_planner.db list-hikes arnaud
 - API : `deploy/hike-planner-api.service` (systemd), écoute `192.168.32.1:8790`, base
   `data/hike_planner.db` ; nginx proxifie `location ^~ /hike-planner/api/`.
 - Inscriptions : `HIKE_ALLOW_SIGNUP=1` (200 comptes max) ; `0` pour les fermer.
+- IA (optionnelle) : clé API Gemini dans `~/.config/hike-planner/gemini.key` (droits `600`,
+  jamais dans le dépôt ; autre chemin : `HIKE_GEMINI_KEY_FILE`). Modèles : `HIKE_GEMINI_MODEL`
+  (compréhension, défaut `gemini-flash-latest`, raisonnement « low », 20 s max puis repli) et
+  `HIKE_GEMINI_FAST_MODEL` (classement, défaut `gemini-flash-lite-latest`). Garde-fous : IA
+  réservée aux comptes connectés, 12 recherches IA / heure / compte, 400 appels / jour au total.
+  Seuls la description, le nom du lieu de départ et les faits publics des itinéraires sont
+  envoyés à Google. `--no-ai` la désactive. Sans clé, la recherche fonctionne sans IA.
 
 Tous les chemins frontend sont relatifs (`./`) : l'app fonctionne à la racine comme sous
 `/hike-planner/`. Sans API (hébergement purement statique), le catalogue reste utilisable.
