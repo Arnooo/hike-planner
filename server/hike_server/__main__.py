@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             static_dir=args.static,
             allow_signup=not args.no_signup,
             ai_enabled=client is not None,
+            proxy_secret=os.environ.get("HIKE_PROXY_SECRET", ""),
         )
         ai_txt = f", IA {client.name} ({client.model} + {client.fast_model})" if client else ", IA désactivée"
         print(f"hike-planner API on http://{args.host}:{server.server_address[1]}{ai_txt}", flush=True)

@@ -29,7 +29,7 @@ from .db import ValidationError
 from . import llm as llm_mod
 from .prefs import apply_wanted, interpret, merge_ai, normalize, parse_wanted
 
-UA = "hike-planner/1.0 (+https://arnaud.joubel.ovh/hike-planner/)"
+UA = "hike-planner/1.0 (+https://apps.joubel.ovh/hike-planner/)"
 IGN = "https://data.geopf.fr"
 WMT = "https://hiking.waymarkedtrails.org/api/v1"
 BROUTER = "https://brouter.de/brouter"
