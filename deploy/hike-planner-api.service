@@ -1,5 +1,5 @@
 [Unit]
-Description=Hike Planner API — accounts, saved hikes per user, hike search (arnaud.joubel.ovh/hike-planner/api/)
+Description=Hike Planner API — accounts, saved hikes per user, hike search (apps.joubel.ovh/hike-planner/api/)
 After=network-online.target docker.service
 Wants=network-online.target
 
@@ -13,6 +13,8 @@ Environment=HIKE_DB=/home/debian/git/hike-planner/data/hike_planner.db
 Environment=HIKE_HOST=192.168.32.1
 Environment=HIKE_PORT=8790
 Environment=HIKE_ALLOW_SIGNUP=1
+# HIKE_PROXY_SECRET: what nginx sends as X-Proxy-Secret
+EnvironmentFile=-/home/debian/.config/hike-planner/proxy.env
 ExecStart=/usr/bin/python3 -m hike_server serve
 Restart=always
 RestartSec=3

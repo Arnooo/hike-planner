@@ -6,6 +6,7 @@ Optionally serves the static ``dist/`` build for local development and E2E tests
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import threading
@@ -119,6 +120,7 @@ def make_server(
     secure_cookies: bool | None = None,
     ai_enabled: bool = False,
     ai_per_hour: int = 12,
+    proxy_secret: str = "",
 ) -> ThreadingHTTPServer:
     jobs = SearchJobs(search_runner) if search_runner else None
     login_limiter = RateLimiter(8, 15 * 60)
@@ -135,12 +137,15 @@ def make_server(
 
         # --- helpers -------------------------------------------------------------
 
+        def _from_proxy(self, header: str) -> str:
+            """What our reverse proxy says. Another container could send the same headers, not its secret."""
+            sent = (self.headers.get("X-Proxy-Secret") or "").encode()
+            if not proxy_secret or not hmac.compare_digest(sent, proxy_secret.encode()):
+                return ""
+            return (self.headers.get(header) or "").strip()
+
         def _client_ip(self) -> str:
-            return (
-                (self.headers.get("X-Real-IP") or "").strip()
-                or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-                or self.client_address[0]
-            )
+            return self._from_proxy("X-Real-IP") or self.client_address[0]
 
         def _api_path(self) -> str | None:
             path = urllib.parse.urlsplit(self.path).path
@@ -193,7 +198,7 @@ def make_server(
         def _cookie(self, value: str, max_age: int) -> str:
             secure = secure_cookies
             if secure is None:
-                secure = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                secure = self._from_proxy("X-Forwarded-Proto").lower() == "https"
             flags = f"Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
             return f"{SESSION_COOKIE}={value}; {flags}{'; Secure' if secure else ''}"
 

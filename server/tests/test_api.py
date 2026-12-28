@@ -127,7 +127,8 @@ class ApiTests(unittest.TestCase):
             return {"results": [{"title": "Boucle test"}], "echo": params}
 
         self.server = make_server(
-            "127.0.0.1", 0, self.store, search_runner=runner, static_dir=dist, max_users=3
+            "127.0.0.1", 0, self.store, search_runner=runner, static_dir=dist, max_users=3,
+            proxy_secret="secret of nginx",
         )
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -137,8 +138,8 @@ class ApiTests(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def call(self, method, path, body=None, cookie="", csrf=True):
-        headers = {"Content-Type": "application/json"}
+    def call(self, method, path, body=None, cookie="", csrf=True, extra=None):
+        headers = {"Content-Type": "application/json", **(extra or {})}
         if csrf:
             headers["X-Requested-With"] = "hike-planner"
         if cookie:
@@ -150,6 +151,19 @@ class ApiTests(unittest.TestCase):
                 return r.status, json.loads(r.read() or b"null"), r.headers.get("Set-Cookie")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"null"), None
+
+    def test_only_the_proxy_tells_the_address(self) -> None:
+        def attempt(ip, secret, pw="wrong"):
+            headers = {"X-Real-IP": ip, "X-Proxy-Secret": secret, "X-Forwarded-Proto": "https"}
+            body = {"username": "arnaud", "password": pw}
+            return self.call("POST", "/api/auth/login", body, extra=headers)
+
+        for i in range(8):  # another container, which changes the address each time
+            self.assertEqual(attempt(f"198.51.100.{i}", "guess")[0], 401)
+        self.assertEqual(attempt("198.51.100.9", "")[0], 429)
+        status, _, cookie = attempt("198.51.100.9", "secret of nginx", "secret-pass")
+        self.assertEqual(status, 200)
+        self.assertIn("Secure", cookie)
 
     def login(self, user="arnaud", pw="secret-pass", prefix="/hike-planner"):
         status, body, cookie = self.call(

@@ -1,7 +1,7 @@
 # Hike Planner — randonnées itinérantes, bivouacs & météo sur le tracé
 
 Outil générique de planification de randonnées multi-jours, servi sous
-`https://arnaud.joubel.ovh/hike-planner/` :
+`https://apps.joubel.ovh/hike-planner/` :
 
 - **Rechercher** : choisir un lieu (géocodage IGN, position GPS ou clic sur la carte) et trouver
   des randonnées accessibles en **X minutes de voiture** (isochrone IGN réel), selon des critères :
